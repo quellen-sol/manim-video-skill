@@ -33,6 +33,14 @@ KOKORO_MODEL="${KOKORO_MODEL:-kokoro}"
 KOKORO_VOICE="${KOKORO_VOICE:-af_heart}"
 export KOKORO_BASE_URL KOKORO_MODEL KOKORO_VOICE
 
+# Narration engine (MANIM_TTS): kokoro, the default, or piper (opt-in: much faster, but a
+# lower-quality voice). The container runs Piper itself on voice files from PIPER_VOICES_DIR (or a
+# default directory). On the host route Piper is a server at PIPER_BASE_URL, like Kokoro, unless
+# PIPER_VOICES_DIR is set and the host Manim's Python has piper-tts.
+PIPER_BASE_URL="${PIPER_BASE_URL:-http://127.0.0.1:8881/v1}"
+PIPER_VOICE="${PIPER_VOICE:-en_US-hfc_female-medium}"
+export PIPER_BASE_URL PIPER_VOICE
+
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # True if the tool exists *and* runs (catches binaries with missing libraries).

@@ -1,6 +1,6 @@
 # Review log: <title>
 
-Scene: `scene.py`, class `Explainer`. Narration: <silent | Kokoro af_heart>.
+Scene: `scene.py`, class `Explainer`. Narration: <silent | Kokoro af_heart | Piper en_US-hfc_female-medium: lower quality than Kokoro, user told>.
 
 ## Iteration 1 (preview)
 

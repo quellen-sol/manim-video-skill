@@ -3,7 +3,7 @@
 - **Request:** <the user's words>
 - **Learning goal:** <one sentence the viewer could say afterwards>
 - **Audience and depth:** <newcomer, intuitive (default) | ... | rigorous, because the user asked for ...>
-- **Narration:** <silent (default) | Kokoro, voice af_heart>
+- **Narration:** <silent (default) | Kokoro, voice af_heart | Piper, voice en_US-hfc_female-medium (user told: lower quality than Kokoro)>
 - **Target length:** <seconds>
 - **Left out on purpose:** <topics cut to keep one clear story>
 

@@ -25,6 +25,10 @@ Commands:
 
 Exit status: 0 rendered and checks passed (WARNs allowed), 1 rendered but a check FAILed,
 2 bad job, 3 refused (running as root), 4 render failed.
+Narration engines: Kokoro (the default; an HTTP server on the host, so the job gets network) or
+Piper (opt-in, job.json "narration.engine": "piper" or MANIM_TTS=piper; runs in this process on the
+voice files the wrapper mounts read-only at /piper-voices, so the job gets no network). Piper's voice
+is lower quality than Kokoro's; the render says so (narration_tts.PIPER_QUALITY_NOTE).
 Never prints environment values; the Kokoro key is only ever read by KokoroService.
 """
 
@@ -43,6 +47,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import narration_tts   # /opt/manim-video/scripts is on PYTHONPATH in the image
+
 JOB = Path(os.environ.get("MANIM_JOB_DIR", "/job"))
 OUT = JOB / "out"
 HELPERS = Path("/opt/manim-video/scripts")
@@ -60,7 +66,9 @@ TOP_KEYS = {"scene", "file", "quality", "fps", "resolution", "renderer", "gpu", 
 # ManimGL (3b1b/manim) idioms that fail or misbehave under Manim Community.
 MANIMGL = re.compile(r"\b(manimlib|manimgl|ShowCreation|ShowCreationThenDestruction|TexMobject|TextMobject|"
                      r"GraphScene|InteractiveScene|TexText)\b|^\s*CONFIG\s*=|self\.embed\(|\.fix_in_frame\(")
-NARRATION_KEYS = {"enabled", "mode", "script", "voice", "speed", "kokoro"}
+NARRATION_KEYS = {"enabled", "engine", "mode", "script", "voice", "speed", "kokoro"}
+# Piper voice files (<voice>.onnx + .onnx.json), mounted read-only by docker/compose.piper.yml.
+PIPER_VOICES = Path(os.environ.get("PIPER_VOICES_DIR") or "/piper-voices")
 KOKORO_KEYS = {"base_url", "model", "voice"}
 CHECK_KEYS = {"light_bg", "min_duration", "max_duration"}
 
@@ -152,8 +160,17 @@ def load_job(raw: dict, quality_override: str | None = None, animations_override
     if not isinstance(k, dict):
         raise JobError('"narration.kokoro" must be an object')
     _unknown(k, KOKORO_KEYS, "narration.kokoro")
+    if n.get("engine") is not None and not isinstance(n.get("engine"), str):
+        raise JobError('"narration.engine" must be "kokoro" (the default) or "piper"')
+    try:
+        engine = narration_tts.engine(n.get("engine"))   # job.json, else MANIM_TTS, else kokoro
+    except narration_tts.TTSError:
+        if n.get("enabled") or n.get("engine") is not None:
+            raise JobError('"narration.engine" (or MANIM_TTS) must be "kokoro" (the default) or "piper"') from None
+        engine = "kokoro"   # a silent job ignores MANIM_TTS
     narr = {
         "enabled": bool(n.get("enabled", False)),
+        "engine": engine,
         "mode": n.get("mode", "voiceover"),
         "script": n.get("script"),
         "voice": n.get("voice") or k.get("voice") or os.environ.get("KOKORO_VOICE") or DEFAULT_VOICE,
@@ -161,6 +178,11 @@ def load_job(raw: dict, quality_override: str | None = None, animations_override
         "base_url": k.get("base_url") or os.environ.get("KOKORO_BASE_URL") or DEFAULT_KOKORO["base_url"],
         "model": k.get("model") or os.environ.get("KOKORO_MODEL") or DEFAULT_KOKORO["model"],
     }
+    if engine == "piper":
+        # "voice" names the chosen engine's voice; a Kokoro name (af_heart) falls back to Piper's.
+        asked = n.get("voice")
+        narr.update(voice=narration_tts.piper_voice_name(asked), model="piper", base_url=None,
+                    voice_ignored=asked if asked and not narration_tts.is_piper_voice(asked) else None)
     if narr["mode"] not in ("voiceover", "mux"):
         raise JobError('"narration.mode" must be "voiceover" (manim-voiceover in the scene) or "mux"')
     if narr["enabled"] and narr["mode"] == "mux" and not narr["script"]:
@@ -169,7 +191,8 @@ def load_job(raw: dict, quality_override: str | None = None, animations_override
         raise JobError('"narration.script" must be a file name in the job directory or an inline object')
     if not isinstance(narr["speed"], (int, float)) or not 0.5 <= narr["speed"] <= 2.0:
         raise JobError('"narration.speed" must be between 0.5 and 2.0')
-    narr["base_url"] = loopback_to_host(narr["base_url"])
+    if narr["base_url"]:
+        narr["base_url"] = loopback_to_host(narr["base_url"])
     job["narration"] = narr
 
     reqs = raw.get("requirements", [])
@@ -218,7 +241,8 @@ def load_job(raw: dict, quality_override: str | None = None, animations_override
         raise JobError('"timeout" must be a positive number of seconds')
     job["timeout"] = t
 
-    job["network"] = "bridge" if (narr["enabled"] or job["requirements"]) else "none"
+    # Kokoro is a server on the host, so Kokoro narration needs the network; Piper runs in-process.
+    job["network"] = "bridge" if ((narr["enabled"] and engine == "kokoro") or job["requirements"]) else "none"
     return job
 
 
@@ -362,6 +386,58 @@ def narration_script_path(narr: dict) -> Path | None:
     return p
 
 
+def narration_env(narr: dict) -> dict:
+    """Settings for the scene's speech service and narrate_mux.py (the Kokoro key is only passed through)."""
+    if narr["engine"] == "piper":
+        return {"MANIM_TTS": "piper", "PIPER_VOICE": narr["voice"], "PIPER_VOICES_DIR": str(PIPER_VOICES)}
+    return {"MANIM_TTS": "kokoro", "KOKORO_BASE_URL": narr["base_url"], "KOKORO_MODEL": narr["model"],
+            "KOKORO_VOICE": narr["voice"]}
+
+
+def narration_problem(job: dict) -> str | None:
+    """Why the job's narration cannot work as set up (None = fine): the scene asks for the other
+    engine, or Piper lacks its package or voice files."""
+    narr = job["narration"]
+    code = "\n".join(ln for ln in (JOB / job["file"]).read_text(errors="replace").splitlines()
+                     if not ln.lstrip().startswith("#"))
+    if narr["engine"] == "piper":
+        if re.search(r"\bKokoroService\s*\(", code):
+            return ("this job selects Piper but the scene calls KokoroService(); use "
+                    "self.set_speech_service(speech_service()) (from narration_tts import speech_service), "
+                    "which follows job.json and MANIM_TTS, or PiperService()")
+        import importlib.util
+        if importlib.util.find_spec("piper") is None:
+            return "the piper-tts package is missing from this image; update it (render-in-container --pull or --build)"
+        if not PIPER_VOICES.is_dir():
+            return (f"no Piper voices at {PIPER_VOICES}: render with scripts/render-in-container.sh, which mounts "
+                    "the host's voice directory (PIPER_VOICES_DIR) read-only")
+        have = narration_tts.installed_piper_voices(PIPER_VOICES)
+        if narr["voice"] not in have:
+            return (f"Piper voice {narr['voice']} is not in the mounted voice directory (installed: "
+                    f"{', '.join(have) or 'none'}); set narration.voice or PIPER_VOICE, or add "
+                    f"{narr['voice']}.onnx and {narr['voice']}.onnx.json (references/narration.md)")
+    elif re.search(r"\bPiperService\s*\(", code):
+        return ('the scene calls PiperService() but the job selects Kokoro; set "narration": {"engine": '
+                '"piper"} in job.json (or MANIM_TTS=piper) so the Piper voices are mounted')
+    return None
+
+
+def narration_setup(job: dict, env: dict) -> Path | None:
+    """Put the narration settings into env and return the script path. Raises JobError."""
+    narr = job["narration"]
+    env.update(narration_env(narr))
+    if narr["engine"] == "piper":
+        env.pop("KOKORO_API_KEY", None)
+        env.pop("PIPER_BASE_URL", None)   # in-process, never a server
+    problem = narration_problem(job)
+    if problem:
+        raise JobError(problem)
+    script_path = narration_script_path(narr)
+    if script_path is not None:
+        env["NARRATION_SCRIPT"] = str(script_path)
+    return script_path
+
+
 def setup_dirs() -> None:
     os.umask(int(os.environ.get("UMASK", "002"), 8))
     for d in (Path(os.environ.get("HOME", "/tmp/home")), Path(os.environ.get("XDG_CACHE_HOME", "/tmp/cache"))):
@@ -468,6 +544,7 @@ def cmd_inspect() -> int:
     print(f"RENDERER={job['renderer']}")
     print(f"GPU={int(job['gpu'] or job['encode'] == 'h264_vaapi')}")
     print(f"NARRATION={int(job['narration']['enabled'])}")
+    print(f"TTS={job['narration']['engine']}")
     print(f"NETWORK={job['network']}")
     return 0
 
@@ -483,6 +560,7 @@ def cmd_doctor() -> int:
     print(f"uid:gid      {os.getuid()}:{os.getgid()} groups {sorted(os.getgroups())}")
     print(f"manim        {first_line(['manim', '--version'])}")
     print(f"voiceover    {first_line([PY, '-c', 'import importlib.metadata as m; print(m.version(\"manim-voiceover\"))'])}")
+    print(f"piper        {first_line([PY, '-c', 'import importlib.metadata as m; print(m.version(\"piper-tts\"), \"(onnxruntime\", m.version(\"onnxruntime\") + \")\")'])}")
     print(f"python       {first_line([PY, '--version'])}")
     print(f"ffmpeg       {first_line(['ffmpeg', '-version'])}")
     print(f"latex        {first_line(['latex', '--version'])}")
@@ -549,14 +627,11 @@ def cmd_geometry() -> int:
             return 4
         narr = job["narration"]
         if narr["enabled"]:
-            env.update(KOKORO_BASE_URL=narr["base_url"], KOKORO_MODEL=narr["model"], KOKORO_VOICE=narr["voice"])
             try:
-                script_path = narration_script_path(narr)
+                narration_setup(job, env)
             except JobError as e:
                 say(f"bad job: {e}")
                 return 2
-            if script_path is not None:
-                env["NARRATION_SCRIPT"] = str(script_path)
             if narr["mode"] == "mux":
                 timeline = OUT / "audio" / "timeline.json"
                 if not timeline.is_file():
@@ -633,14 +708,11 @@ def cmd_still(k: str) -> int:
             return 4
         narr = job["narration"]
         if narr["enabled"]:
-            env.update(KOKORO_BASE_URL=narr["base_url"], KOKORO_MODEL=narr["model"], KOKORO_VOICE=narr["voice"])
             try:
-                script_path = narration_script_path(narr)
+                narration_setup(job, env)
             except JobError as e:
                 say(f"bad job: {e}")
                 return 2
-            if script_path is not None:
-                env["NARRATION_SCRIPT"] = str(script_path)
             if narr["mode"] == "mux":
                 timeline = OUT / "audio" / "timeline.json"
                 if not timeline.is_file():
@@ -720,25 +792,33 @@ def cmd_render(quality: str | None, animations: str | None = None, workers: str 
     if not install_requirements(job, log, env):
         return finish("failed", 4)
 
-    # Narration settings for KokoroService / narrate_mux.py (the key itself is only passed through).
+    # Narration settings for the speech service / narrate_mux.py (the Kokoro key is only passed through).
     narr = job["narration"]
     timeline = None
     if narr["enabled"]:
-        env.update(KOKORO_BASE_URL=narr["base_url"], KOKORO_MODEL=narr["model"], KOKORO_VOICE=narr["voice"])
-        problem = kokoro_reachable(narr["base_url"])
-        if problem:
-            say(f"narration: {problem}. Is the TTS server running, and did the wrapper give the "
-                "container network access (it does for narrated jobs)?")
-            return finish("failed", 4)
-        summary["narration"] = {"mode": narr["mode"], "voice": narr["voice"], "model": narr["model"],
-                                "base_url": narr["base_url"], "key_passed": bool(env.get("KOKORO_API_KEY"))}
         try:
-            script_path = narration_script_path(narr)
+            script_path = narration_setup(job, env)
         except JobError as e:
             say(f"bad job: {e}")
             return finish("failed", 2)
+        if narr["engine"] == "kokoro":
+            problem = kokoro_reachable(narr["base_url"])
+            if problem:
+                say(f"narration: {problem}. Is the TTS server running, and did the wrapper give the "
+                    "container network access (it does for Kokoro narration)?")
+                return finish("failed", 4)
+            summary["narration"] = {"engine": "kokoro", "mode": narr["mode"], "voice": narr["voice"],
+                                    "model": narr["model"], "base_url": narr["base_url"],
+                                    "key_passed": bool(env.get("KOKORO_API_KEY"))}
+        else:
+            if narr.get("voice_ignored"):
+                say(f"narration: {narr['voice_ignored']} is a Kokoro voice; Piper speaks with {narr['voice']}")
+            say(f"narration: Piper, voice {narr['voice']}, synthesized inside the container (no network)")
+            say(f"NOTE for the user: {narration_tts.PIPER_QUALITY_NOTE}")
+            summary["narration"] = {"engine": "piper", "mode": narr["mode"], "voice": narr["voice"],
+                                    "synthesis": "in-process, voice files mounted read-only",
+                                    "quality_note": narration_tts.PIPER_QUALITY_NOTE}
         if script_path is not None:
-            env["NARRATION_SCRIPT"] = str(script_path)
             if narr["mode"] == "mux":
                 t0 = time.monotonic()
                 audio_dir = OUT / "audio"
@@ -931,7 +1011,18 @@ def cmd_render(quality: str | None, animations: str | None = None, workers: str 
                                                            if job['renderer'] == 'opengl' else ""),
              f"- timings (s): " + ", ".join(f"{k} {v}" for k, v in summary["timings"].items()),
              f"- LayoutGuard: {summary['layout_guard']}; GeometryGuard: {summary['geometry']['status']}",
-             f"- overall check result: **{summary['checks']}**", "", "## Checks", "",
+             f"- overall check result: **{summary['checks']}**", ""]
+    if narr["enabled"]:
+        nar = summary["narration"]
+        lines += ["## Narration", ""]
+        if nar["engine"] == "piper":
+            lines += [f"- engine **Piper** (opt-in), voice {nar['voice']}, mode {nar['mode']}; synthesized inside "
+                      "the container, no network",
+                      f"- **Tell the user:** {narration_tts.PIPER_QUALITY_NOTE}"]
+        else:
+            lines += [f"- engine Kokoro (the default), voice {nar['voice']}, mode {nar['mode']}, server {nar['base_url']}"]
+        lines.append("")
+    lines += ["## Checks", "",
              f"- bounds: {job['width']}x{job['height']}, duration "
              f"{job['checks'].get('min_duration', 3.0)}-{job['checks'].get('max_duration', 900.0)} s, "
              f"{'audio expected' if narr['enabled'] else 'silent expected'}"]

@@ -49,8 +49,17 @@ Environment (all optional):
   KOKORO_API_KEY   given to narrated jobs only, by name, never printed. If unset, it is read from
                    KOKORO_ENV_FILE (default ~/.config/agent-stack/gateway.env, if readable).
   KOKORO_BASE_URL, KOKORO_MODEL, KOKORO_VOICE   defaults for narrated jobs (job.json wins)
-  MANIM_TTS_NETWORK  network for narrated jobs: bridge (default; the host is reached through
+  MANIM_TTS_NETWORK  network for Kokoro-narrated jobs: bridge (default; the host is reached through
                    host.docker.internal) or host (fallback if that route is blocked)
+  MANIM_TTS        narration engine when job.json "narration.engine" is unset: kokoro (default) or
+                   piper (opt-in: much faster, but a lower-quality voice than Kokoro). Piper runs
+                   inside the container on voice files mounted read-only, so Piper jobs get no
+                   network and no key.
+  PIPER_VOICES_DIR host directory of Piper voices (<voice>.onnx + <voice>.onnx.json). Default: the
+                   first of $MANIM_VIDEO_HOME/piper-voices (~/.local/share/manim-video/piper-voices;
+                   Windows %LOCALAPPDATA%\\manim-video\\piper-voices) and
+                   ~/.local/share/agent-stack/piper-voices that holds a voice.
+  PIPER_VOICE      Piper voice when job.json "narration.voice" is not one (default en_US-hfc_female-medium)
 """
 
 from __future__ import annotations
@@ -138,6 +147,38 @@ def to_docker_path(path: str, windows: bool = IS_WINDOWS) -> str:
     if len(rest) > 1:
         rest = rest.rstrip("/")
     return f"{m.group(1).upper()}:{rest}"
+
+
+def data_dir() -> Path:
+    """The skill's per-user data directory (MANIM_VIDEO_HOME, as in scripts/_env.sh)."""
+    if os.environ.get("MANIM_VIDEO_HOME"):
+        return Path(os.environ["MANIM_VIDEO_HOME"]).expanduser()
+    if IS_WINDOWS and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "manim-video"
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "manim-video"
+
+
+def piper_voice_dirs() -> list:
+    """Where Piper voice files are looked for, in order: PIPER_VOICES_DIR if set, otherwise the
+    skill's data directory and then the agent-stack Talk voices on the nucbox."""
+    if os.environ.get("PIPER_VOICES_DIR"):
+        return [Path(os.environ["PIPER_VOICES_DIR"]).expanduser()]
+    return [data_dir() / "piper-voices", Path.home() / ".local" / "share" / "agent-stack" / "piper-voices"]
+
+
+def piper_voices(d: Path) -> list:
+    """Voice names in d (each needs <voice>.onnx and <voice>.onnx.json)."""
+    if not d.is_dir():
+        return []
+    return sorted(p.name[: -len(".onnx")] for p in d.glob("*.onnx") if Path(f"{p}.json").is_file())
+
+
+def find_piper_voices():
+    """The first Piper voice directory that holds a voice, or None."""
+    for d in piper_voice_dirs():
+        if piper_voices(d):
+            return d.resolve()
+    return None
 
 
 def cache_dir() -> Path:
@@ -511,6 +552,13 @@ def cmd_check(r: Runner, tts: bool) -> int:
         res = kokoro_check(base, r.env.get("KOKORO_API_KEY"))
         print(f"{'ok  ' if res.startswith('ok') else 'WARN'} Kokoro at {base}: {res}; "
               f"key {'set (not shown)' if r.env.get('KOKORO_API_KEY') else 'not set'}")
+        vdir = find_piper_voices()
+        if vdir:
+            print(f"ok   Piper (opt-in, MANIM_TTS=piper; lower quality than Kokoro, much faster): voices in "
+                  f"{vdir}: {', '.join(piper_voices(vdir))}")
+        else:
+            print(f"note Piper (opt-in) has no voice files in {' or '.join(str(d) for d in piper_voice_dirs())}; "
+                  "needed only for MANIM_TTS=piper (references/narration.md)")
     if IS_MAC or IS_WINDOWS:
         print("note GPU: Docker Desktop gives Linux containers no GPU for this skill; renders use the CPU")
     print("RESULT: " + ("READY" if not bad else "NOT READY") + (" (image missing or stale: the first render "
@@ -586,9 +634,9 @@ def main(argv: list[str]) -> int:
 
     # Validate job.json in a throwaway container (no network, no mounts) and read the settings.
     info = subprocess.run([r.docker, "run", "--rm", "-i", "--network", "none", "--user", f"{r.uid}:{r.gid}",
-                           "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", r.image,
-                           "inspect"], input=(job / "job.json").read_bytes(), stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE)
+                           "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                           "-e", "MANIM_TTS", r.image, "inspect"],   # MANIM_TTS by name: the engine default
+                          input=(job / "job.json").read_bytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     text = info.stdout.decode(errors="replace")
     if info.returncode != 0:
         for line in text.splitlines():
@@ -599,6 +647,7 @@ def main(argv: list[str]) -> int:
         return 2
     s = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     narrated = s.get("NARRATION") == "1"
+    piper = narrated and s.get("TTS") == "piper"     # Piper runs in the container: no network, no key
     network = "bridge" if s.get("NETWORK") == "bridge" else "none"
     if network == "bridge":
         tn = os.environ.get("MANIM_TTS_NETWORK") or "bridge"
@@ -607,8 +656,8 @@ def main(argv: list[str]) -> int:
         network = tn
     want_gpu = s.get("GPU") == "1" if o["gpu"] is None else o["gpu"]
     action = o["action"]
-    if action == "frames":          # still extraction needs no network, key or GPU
-        network, narrated, want_gpu = "none", False, False
+    if action == "frames":          # still extraction needs no network, key, voices or GPU
+        network, narrated, piper, want_gpu = "none", False, False, False
         o["nvidia"] = False
     if action == "geometry":        # a dry run draws nothing
         want_gpu = False
@@ -618,14 +667,29 @@ def main(argv: list[str]) -> int:
     if o["nvidia"]:
         r.enable_nvidia()
     r.env["MANIM_NETWORK"] = network
-    r.kokoro_key(narrated)
+    r.kokoro_key(narrated and not piper)
+    voices_desc = ""
+    if piper:
+        vdir = find_piper_voices()
+        if vdir is None:
+            fail(2, "Piper narration needs voice files (<voice>.onnx and <voice>.onnx.json); none in "
+                    + " or ".join(str(d) for d in piper_voice_dirs())
+                    + ". Set PIPER_VOICES_DIR or download a voice (references/narration.md)")
+        try:
+            r.env["MANIM_PIPER_VOICES"] = to_docker_path(str(vdir))
+        except PathError as e:
+            fail(2, f"Piper voice directory: {e}")
+        r.compose_files += ["-f", str(DOCKER_DIR / "compose.piper.yml")]
+        voices_desc = f", narration Piper (voices {vdir}, read-only; lower quality than Kokoro)"
+    elif narrated:
+        voices_desc = ", narration Kokoro"
 
     r.new_project(str(job))
     gpu_desc = "off"
     if r.gpu_on:
         gpu_desc = "on" + (f" (video {r.env.get('VIDEO_GID')}, render {r.env.get('RENDER_GID')})"
                            if "RENDER_GID" in r.env else " (nvidia)")
-    note(f"job {job}: scene {s.get('SCENE', '')}, GPU {gpu_desc}, network {network}")
+    note(f"job {job}: scene {s.get('SCENE', '')}, GPU {gpu_desc}, network {network}{voices_desc}")
     if action == "frames":
         args = ["frames", *o["frame_args"]]
     elif action == "still":

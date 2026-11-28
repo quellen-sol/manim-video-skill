@@ -18,7 +18,9 @@
 #
 # Environment (all optional):
 #   PREVIEW_QUALITY  l (default) | m           FINAL_QUALITY  h (default) | p | k | m
-#   KOKORO_BASE_URL, KOKORO_MODEL, KOKORO_VOICE, KOKORO_API_KEY   narration settings
+#   KOKORO_BASE_URL, KOKORO_MODEL, KOKORO_VOICE, KOKORO_API_KEY   narration settings (Kokoro)
+#   MANIM_TTS=piper  narrate with Piper instead (scenes using speech_service()): much faster, but a
+#                    lower-quality voice. PIPER_BASE_URL (default http://127.0.0.1:8881/v1), PIPER_VOICE
 #
 # The scene file's directory is the project directory: keep the scene, its assets and
 # its output (media/) there.
@@ -63,7 +65,11 @@ if [ -n "$GL_HITS" ]; then
 fi
 
 NARRATED=0
-grep -qE 'VoiceoverScene|KokoroService' "$PROJECT_DIR/$REL" && NARRATED=1
+grep -qE 'VoiceoverScene|KokoroService|PiperService|speech_service' "$PROJECT_DIR/$REL" && NARRATED=1
+if [ "$NARRATED" = 1 ] && [ "$(printf '%s' "${MANIM_TTS:-kokoro}" | tr '[:upper:]' '[:lower:]')" = piper ]; then
+  echo "render.sh: narration engine Piper (${PIPER_VOICES_DIR:+in-process, voices in $PIPER_VOICES_DIR}${PIPER_VOICES_DIR:-server $PIPER_BASE_URL}), voice $PIPER_VOICE"
+  echo "render.sh: NOTE for the user: $(PYTHONPATH="$SCRIPTS_DIR" python3 -c 'import narration_tts; print(narration_tts.PIPER_QUALITY_NOTE)')"
+fi
 
 MANIM_BIN="$(host_manim)"
 if [ -z "$MANIM_BIN" ]; then

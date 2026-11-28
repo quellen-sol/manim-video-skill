@@ -2,12 +2,15 @@
 # End-to-end test of the container route. Run from anywhere; needs Docker. About 3 minutes once
 # the image is built (the first build takes about 6 minutes).
 #
-#   tests/test_container.sh [--no-tts] [--no-gpu]
+#   tests/test_container.sh [--no-tts] [--no-piper] [--no-gpu]
 #
 # Checks: the image builds and is current; a silent preview with Text, MathTex, Tex and Axes
 # renders (CPU default, network none) with video, report and stills owned by the caller; --frames
 # and --still work; a narrated job reaches Kokoro from inside the container (voiceover and mux
-# modes) without the key appearing in any output; the image refuses root; bad job.json and
+# modes) without the key appearing in any output; the opt-in Piper engine narrates inside the
+# container with no network and no key (voiceover job, and the mux job switched by MANIM_TTS), says
+# it is lower quality than Kokoro, and puts every sentence where the scene timed it
+# (check_av_sync.py); the image refuses root; bad job.json and
 # ManimGL code are rejected; parallel sections ("workers": 2) and "encoders": 4 give exactly the
 # serial render's frames; a GPU-override run sees the render node (if the host has one); SIGTERM
 # to the wrapper mid-render exits 130 and removes the container; no containers or networks are
@@ -17,25 +20,31 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 R="$ROOT/skills/manim-video/scripts/render-in-container.sh"
 WORK="$ROOT/out/test-container"
 IMAGE="${MANIM_IMAGE:-manim-video:local}"
-TTS=1; GPU=1
-for a in "$@"; do case "$a" in --no-tts) TTS=0 ;; --no-gpu) GPU=0 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
+TTS=1; PIPER=1; GPU=1
+for a in "$@"; do case "$a" in --no-tts) TTS=0 ;; --no-piper) PIPER=0 ;; --no-gpu) GPU=0 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
+unset MANIM_TTS PIPER_VOICE   # Kokoro must be the default here; the Piper tests set what they need
 
 PASS=0; FAIL=0
 pass() { printf 'PASS  %s\n' "$*"; PASS=$((PASS+1)); }
 fail() { printf 'FAIL  %s\n' "$*"; FAIL=$((FAIL+1)); }
 skip() { printf 'SKIP  %s\n' "$*"; }
 field() { python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ''))" "$@"; }
+av_sync() {  # av_sync VIDEO CHECK_ARGS...: decode the audio in the image, then tests/check_av_sync.py
+  local v="$1"; shift
+  docker run --rm --network none --user "$(id -u):$(id -g)" -v "$(dirname "$v"):/v:ro" "$IMAGE" exec \
+    ffmpeg -v error -i "/v/$(basename "$v")" -map 0:a:0 -ac 1 -ar 16000 -f s16le - | python3 "$ROOT/tests/check_av_sync.py" "$@"
+}
 frames_md5() {  # md5 of every decoded frame, in order
   docker run --rm --network none --user "$(id -u):$(id -g)" -v "$(dirname "$1"):/v:ro" "$IMAGE" exec \
     ffmpeg -v error -i "/v/$(basename "$1")" -map 0:v:0 -f framemd5 - | grep -v '^#' | awk -F, '{print $6}' | md5sum
 }
 
 rm -rf "$WORK"; mkdir -p "$WORK"
-cp -r "$ROOT/tests/jobs/smoke" "$ROOT/tests/jobs/narrated" "$ROOT/tests/jobs/mux" "$WORK/"
+cp -r "$ROOT/tests/jobs/smoke" "$ROOT/tests/jobs/narrated" "$ROOT/tests/jobs/mux" "$ROOT/tests/jobs/piper" "$WORK/"
 # Containers of THIS test's jobs (other renders may run concurrently and are not counted).
 own_containers() {
   docker ps -a --filter label=com.docker.compose.service=manim --format '{{.Label "com.docker.compose.project"}}' \
-    | grep -cE '^manim-(smoke|smoke-gpu|smoke-par|smoke-enc|smoke-int|trap-[a-z]+-[12]|narrated|mux|gl|doctor)-[0-9]+-[0-9]+$' || true
+    | grep -cE '^manim-(smoke|smoke-gpu|smoke-par|smoke-enc|smoke-int|trap-[a-z]+-[12]|narrated|narrated-piper|mux|mux-piper|piper|gl|doctor)-[0-9]+-[0-9]+$' || true
 }
 networks_before="$(docker network ls -q | sort | tr '\n' ' ')"
 
@@ -122,6 +131,35 @@ if [ $TTS -eq 1 ] && curl -s -o /dev/null --max-time 5 http://127.0.0.1:8880/v1/
   unset key
 else
   skip "Kokoro not reachable at 127.0.0.1:8880 (or --no-tts); narration tests skipped"
+fi
+
+# 5b. Piper (opt-in engine): in-process in the container, no network, no key, user told it is lower quality
+if [ $PIPER -eq 1 ] && "$R" --check --tts 2>/dev/null | grep -q '^ok   Piper'; then
+  out="$("$R" "$WORK/piper" 2>&1)"; rc=$?
+  if [ $rc -eq 0 ] && grep -q "network none, narration Piper" <<<"$out" && grep -q "1 audio stream" "$WORK/piper/out/report.md"; then
+    pass "Piper job (voiceover + speech_service) narrates inside the container with network none; audio present"
+  else fail "Piper job (exit $rc): $(printf '%s' "$out" | tail -3)"; fi
+  grep -q "NOTE for the user: Piper's voice is lower quality than Kokoro's" <<<"$out" \
+    && grep -q "Tell the user:.*lower quality than Kokoro" "$WORK/piper/out/report.md" \
+    && pass "Piper render tells the user it is lower quality than Kokoro (terminal and report.md)" || fail "Piper quality notice missing"
+  grep -q "PASS av_length" "$WORK/piper/out/report.md" && pass "Piper: audio track as long as the video" || fail "Piper av_length"
+  media="$WORK/piper/$(field "$WORK/piper/out/summary.json" media_video)"
+  sync="$(av_sync "$WORK/piper/out/PiperNarrated-preview.mp4" --srt "${media%.mp4}.srt" --clips "$WORK/piper/out/media/voiceovers")"
+  grep -q "av_sync: PASS" <<<"$sync" && pass "Piper voiceover: every sentence sounds where the scene timed it ($(grep -c ' ok$' <<<"$sync") of 3 within 0.1 s)" \
+    || fail "Piper voiceover sync: $sync"
+  cp -r "$ROOT/tests/jobs/mux" "$WORK/mux-piper"
+  out="$(MANIM_TTS=piper "$R" "$WORK/mux-piper" 2>&1)"; rc=$?
+  if [ $rc -eq 0 ] && grep -q "network none, narration Piper" <<<"$out" && grep -q '"engine": "piper"' "$WORK/mux-piper/out/audio/timeline.json"; then
+    pass "MANIM_TTS=piper switches the unchanged mux job to Piper (network none)"
+  else fail "mux job with MANIM_TTS=piper (exit $rc): $(printf '%s' "$out" | tail -3)"; fi
+  sync="$(av_sync "$WORK/mux-piper/out/Muxed-preview.mp4" --timeline "$WORK/mux-piper/out/audio/timeline.json")"
+  grep -q "av_sync: PASS" <<<"$sync" && pass "Piper mux: clips muxed at their timeline starts (within 0.1 s)" || fail "Piper mux sync: $sync"
+  cp -r "$ROOT/tests/jobs/narrated" "$WORK/narrated-piper"
+  out="$(MANIM_TTS=piper "$R" "$WORK/narrated-piper" 2>&1)"; rc=$?
+  [ $rc -eq 2 ] && grep -q "selects Piper but the scene calls KokoroService" <<<"$out" \
+    && pass "Piper selected for a scene hard-wired to KokoroService: refused with a fix (exit 2)" || fail "engine mismatch: exit $rc"
+else
+  skip "no Piper voice files found (or --no-piper); Piper tests skipped"
 fi
 
 # 6. GPU override

@@ -95,6 +95,10 @@ host route, `render.sh` prints the last 60 lines and keeps logs under `<project>
 - `ModuleNotFoundError: manim_voiceover`: the renderer lacks it. The image has it; on the host
   route use `setup_env.sh --host`, or the fallback (`"mode": "mux"`, or `narrate_mux.py`).
 - `Kokoro TTS request ... failed`: run `check_env.sh --tts`; check `KOKORO_BASE_URL` and the key.
+- `Piper voice ... is not in ...` or `Piper narration needs voice files`: the opt-in Piper engine
+  needs `<voice>.onnx` and `<voice>.onnx.json` in its voice directory; `render-in-container.sh
+  --check --tts` shows which directory and voices it finds ([narration.md](narration.md)).
+- `Piper TTS request ... failed` (host route only): no Piper server at `PIPER_BASE_URL`.
 - Audio cut off at the end: add `self.wait(0.5)` after the last `voiceover` block.
 - Narration drifts out of step in the fallback path: look for `NARRATION` warnings from
   `Timeline.sync` and shorten the animations of the beat before.

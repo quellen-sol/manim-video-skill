@@ -1,0 +1,13 @@
+# Added by scripts/render-in-container only for narrated jobs that use Piper (job.json
+# "narration.engine": "piper" or MANIM_TTS=piper). Piper runs inside the container, so these jobs
+# keep network_mode none: this file only mounts the host's Piper voice directory, read-only.
+# MANIM_PIPER_VOICES is the host directory the wrapper resolved (PIPER_VOICES_DIR, or a default).
+services:
+  manim:
+    environment:
+      - PIPER_VOICES_DIR=/piper-voices
+    volumes:
+      - type: bind
+        source: ${MANIM_PIPER_VOICES:?set MANIM_PIPER_VOICES to the host directory of Piper voices}
+        target: /piper-voices
+        read_only: true

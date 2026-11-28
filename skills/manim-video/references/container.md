@@ -3,7 +3,8 @@
 The default way to render is the `manim-video:local` image, run by
 `scripts/render-in-container.sh`. The image is pulled from GHCR (the build the repository
 publishes for exactly these sources) or built locally. Everything the render needs is inside the image: Manim Community
-0.22.1, manim-voiceover 0.4.0 with `KokoroService`, LaTeX, ffmpeg, Cairo/Pango with Noto fonts, and
+0.22.1, manim-voiceover 0.4.0 with `KokoroService` and `PiperService` (piper-tts 1.8.0, the opt-in
+TTS engine), LaTeX, ffmpeg, Cairo/Pango with Noto fonts, and
 the skill's helpers. The host needs only Docker with the compose plugin. You hand the container a
 job directory, and it writes a video, stills and a check report into that directory's `out/`.
 
@@ -62,10 +63,11 @@ work. It runs as your uid and gid, so everything in `out/` belongs to you.
 | `renderer` | `"cairo"` | `cairo` (complete, CPU) or `opengl` (see "GPU" below; less complete) |
 | `gpu` | `false` | pass the host's `/dev/dri` into the container (opt-in) |
 | `encode` | `"manim"` | keep Manim's own H.264 (libx264, CRF 23), or re-encode with `"libx264"` (CRF 20) or `"h264_vaapi"` (needs `gpu`) |
-| `narration.enabled` | `false` | narrated video; gives the container network access to the TTS server only |
+| `narration.enabled` | `false` | narrated video; with Kokoro, gives the container network access to the TTS server only |
+| `narration.engine` | `MANIM_TTS`, else `"kokoro"` | `kokoro` (the default) or `piper` (opt-in: much faster, **lower-quality voice**; runs in the container with no network; tell the user). See [narration.md](narration.md) |
 | `narration.mode` | `"voiceover"` | `voiceover` (manim-voiceover in the scene) or `mux` (fallback: WAV per beat, muxed after rendering) |
 | `narration.script` | none | narration text: a file name in the job directory or an inline `{"beats": [{"id", "text"}]}` object; required for `mux` |
-| `narration.voice` | `"af_heart"` | Kokoro voice |
+| `narration.voice` | `"af_heart"` (Piper: `"en_US-hfc_female-medium"`) | the engine's voice; with Piper a Kokoro name falls back to `PIPER_VOICE` or the default |
 | `narration.speed` | `1.0` | speech speed (`mux` mode) |
 | `narration.kokoro.base_url` | `http://host.docker.internal:8880/v1` | OpenAI-compatible TTS endpoint; `127.0.0.1`/`localhost` are rewritten to the host |
 | `narration.kokoro.model` | `"kokoro"` | TTS model |
@@ -129,7 +131,7 @@ re-signs HTTPS), use `--pull`.
 
 ## Narration in the container
 
-Set `"narration": {"enabled": true, ...}` in job.json. Then:
+Set `"narration": {"enabled": true, ...}` in job.json. With Kokoro, the default engine:
 
 - The container gets network access (silent jobs get none) and the host's Kokoro server at
   `host.docker.internal:8880`, mapped to the Docker host gateway.
@@ -145,6 +147,20 @@ Set `"narration": {"enabled": true, ...}` in job.json. Then:
   `TL = Timeline(os.environ.get("NARRATION_TIMELINE", "audio/timeline.json"))`.
 - If the host-gateway route is blocked (for example by a host firewall), run with
   `MANIM_TTS_NETWORK=host` to give narrated jobs the host's network instead.
+
+With Piper (`"engine": "piper"` or `MANIM_TTS=piper`; opt-in, much faster, lower-quality voice):
+
+- Piper runs inside the container (piper-tts, CPU), so the job keeps `network_mode: none` and
+  never receives the Kokoro key. Nothing listens anywhere: no server, port or host route is
+  involved, so a loopback-only Piper server on the host stays loopback-only.
+- The wrapper adds `docker/compose.piper.yml`, which mounts the host's voice directory read-only
+  at `/piper-voices` (`PIPER_VOICES_DIR`, or the defaults in [narration.md](narration.md)); the
+  wrapper stops with a hint if it finds no voice, and the job stops (exit 2) if the chosen voice
+  is not there or the scene calls `KokoroService()` directly.
+- The render prints `NOTE for the user: Piper's voice is lower quality than Kokoro's ...`, and
+  `out/report.md` and `summary.json` (`narration.quality_note`) carry the same note: pass it on.
+- Both modes work as with Kokoro; the scene uses `speech_service()`, and mux mode writes the
+  engine into `out/audio/timeline.json`.
 
 ## GPU (opt-in)
 
@@ -216,7 +232,8 @@ The style follows the host's media-stack compose file (TZ/UMASK environment, bin
 - `docker compose run --rm`, one compose project per job (`manim-<job>-<time>-<pid>`), and a
   cleanup trap that removes the container on exit, error, Ctrl-C or SIGTERM;
 - no restart policy, no published ports, no `container_name`;
-- `network_mode` (`none` for silent jobs, `bridge` for narration or extra requirements), so
+- `network_mode` (`none` for silent and Piper-narrated jobs, `bridge` for Kokoro narration or extra
+  requirements), so
   compose creates no project network to leave behind;
 - runs as the caller's uid:gid; the image's entrypoint refuses uid 0 or gid 0;
 - read-only root filesystem with a tmpfs `/tmp`, `cap_drop: ALL`, `no-new-privileges`, and an
@@ -266,6 +283,8 @@ test. The container route never used the host ffmpeg: the image has its own ffmp
 | `cannot talk to the Docker daemon` | the user must be in the `docker` group (needs an administrator); otherwise use the host route |
 | `bad job.json: unknown key(s)` | a typo; see the table above |
 | `narration: cannot reach the TTS server` | is Kokoro running (`curl 127.0.0.1:8880/v1/models` on the host)? Try `MANIM_TTS_NETWORK=host` |
+| `Piper narration needs voice files` / `Piper voice ... is not in the mounted voice directory` | set `PIPER_VOICES_DIR`, or fetch the voice ([narration.md](narration.md)); `--check --tts` shows what the wrapper finds |
+| `this job selects Piper but the scene calls KokoroService()` | use `self.set_speech_service(speech_service())` (`from narration_tts import speech_service`) |
 | `AttributeError: VMobject object has no attribute 'should_render'` | the OpenGL renderer cannot draw a bare `VMobject()`; use `renderer: cairo`, or `TracedPath`/`always_redraw` shapes |
 | `out is not writable` | the job directory belongs to another user; render as its owner |
 | render fails with a LaTeX error | see [troubleshooting.md](troubleshooting.md); the full log is `out/render.log` |

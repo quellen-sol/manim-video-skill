@@ -192,6 +192,72 @@ class PullFirst(unittest.TestCase):
             self.assertTrue(ok, f"{path} is not covered by the image workflow's paths: {pats}")
 
 
+tts = load("narration_tts", SKILL / "scripts" / "narration_tts.py")
+
+
+class PiperSettings(unittest.TestCase):
+    """The opt-in Piper engine: engine and voice resolution, and where the wrapper finds voices."""
+    KEYS = ("MANIM_TTS", "PIPER_VOICE", "PIPER_VOICES_DIR", "MANIM_VIDEO_HOME", "HOME", "XDG_DATA_HOME")
+
+    def setUp(self):
+        self.saved = {k: os.environ.pop(k, None) for k in self.KEYS}
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        os.environ["HOME"] = str(self.home)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def voice(self, d: Path, name: str, config: bool = True) -> None:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{name}.onnx").write_bytes(b"x")
+        if config:
+            (d / f"{name}.onnx.json").write_text("{}")
+
+    def test_engine(self):
+        self.assertEqual(tts.engine(), "kokoro")                 # Kokoro stays the default
+        os.environ["MANIM_TTS"] = "Piper"
+        self.assertEqual(tts.engine(), "piper")
+        self.assertEqual(tts.engine("kokoro"), "kokoro")         # job.json wins over MANIM_TTS
+        with self.assertRaises(tts.TTSError):
+            tts.engine("espeak")
+
+    def test_voice_names(self):
+        self.assertEqual(tts.piper_voice_name(None), "en_US-hfc_female-medium")
+        self.assertEqual(tts.piper_voice_name("af_heart"), "en_US-hfc_female-medium")   # a Kokoro voice
+        self.assertEqual(tts.piper_voice_name("en_US-lessac-medium"), "en_US-lessac-medium")
+        os.environ["PIPER_VOICE"] = "en_GB-alan-low"
+        self.assertEqual(tts.piper_voice_name("af_heart"), "en_GB-alan-low")
+        self.assertIn("lower quality than Kokoro", tts.PIPER_QUALITY_NOTE)
+
+    def test_voice_dirs(self):
+        if ric.IS_WINDOWS:
+            self.skipTest("POSIX default locations")
+        own = self.home / ".local" / "share" / "manim-video" / "piper-voices"
+        stack = self.home / ".local" / "share" / "agent-stack" / "piper-voices"
+        self.assertEqual(ric.piper_voice_dirs(), [own, stack])
+        self.assertIsNone(ric.find_piper_voices())
+        self.voice(stack, "en_US-lessac-medium")
+        self.voice(own, "half-voice", config=False)              # .onnx without .onnx.json: not a voice
+        self.assertEqual(ric.find_piper_voices(), stack.resolve())
+        self.voice(own, "en_US-hfc_female-medium")
+        self.assertEqual(ric.find_piper_voices(), own.resolve())
+        self.assertEqual(ric.piper_voices(own), ["en_US-hfc_female-medium"])
+        os.environ["PIPER_VOICES_DIR"] = str(self.home / "elsewhere")
+        self.assertEqual(ric.piper_voice_dirs(), [self.home / "elsewhere"])
+        self.assertIsNone(ric.find_piper_voices())               # an explicit directory is the only one
+
+    def test_compose_overlay_mounts_read_only(self):
+        text = (SKILL / "docker" / "compose.piper.yml").read_text()
+        self.assertIn("read_only: true", text)
+        self.assertIn("target: /piper-voices", text)
+        self.assertNotIn("network", text.split("services:", 1)[1])   # Piper jobs keep network none
+
+
 class Installer(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

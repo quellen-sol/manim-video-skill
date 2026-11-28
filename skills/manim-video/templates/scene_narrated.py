@@ -1,9 +1,11 @@
-"""<Title>: <one-sentence learning goal>. Narrated with Kokoro through manim-voiceover.
+"""<Title>: <one-sentence learning goal>. Narrated through manim-voiceover.
 
 Render: "$SKILL_DIR/scripts/render-in-container.sh" JOB_DIR, with job.json
   {"scene": "Explainer", "narration": {"enabled": true, "script": {"beats": [...]}}}
-(only narrated jobs reach the TTS server; clips are cached in out/media/voiceovers/, so
-re-renders only synthesize changed sentences). Host route: render.sh preview scene.py Explainer.
+(clips are cached in out/media/voiceovers/, so re-renders only synthesize changed sentences).
+Host route: render.sh preview scene.py Explainer.
+The voice is Kokoro by default. "engine": "piper" in job.json's "narration" (or MANIM_TTS=piper)
+switches to Piper with no code change: much faster, but a lower-quality voice; tell the user.
 With the words in job.json, write  text=line("intro")  (from narration_script import line)
 instead of the literal strings below.
 """
@@ -11,7 +13,7 @@ instead of the literal strings below.
 from manim import *
 from manim_voiceover import VoiceoverScene
 
-from kokoro_service import KokoroService  # on PYTHONPATH in the render image (and under render.sh)
+from narration_tts import speech_service  # on PYTHONPATH in the render image (and under render.sh)
 
 try:  # layout and geometry checkers; on PYTHONPATH in the render image (and under render.sh)
     from manim_qa import LayoutGuard
@@ -50,8 +52,8 @@ LABEL_SIZE = 30
 
 class Explainer(GeometryGuard, LayoutGuard, VoiceoverScene):
     def construct(self):
-        # Voice, model and server come from KOKORO_VOICE / KOKORO_MODEL / KOKORO_BASE_URL.
-        self.set_speech_service(KokoroService())
+        # Kokoro (default) or Piper, as job.json "narration.engine" / MANIM_TTS says; voice from job.json.
+        self.set_speech_service(speech_service())
         self.beat_intro()
         self.beat_idea()
         self.wait(0.5)

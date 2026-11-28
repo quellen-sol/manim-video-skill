@@ -1,6 +1,8 @@
 # Narration
 
 Narration is optional. Ask the user before planning (SKILL.md Step 0); silent is the default.
+The voice is Kokoro unless the user opts into Piper, which is much faster but sounds worse
+([Engines](#engines-kokoro-default-or-piper-opt-in)).
 
 ## Writing the script
 
@@ -14,13 +16,56 @@ Narration is optional. Ask the user before planning (SKILL.md Step 0); silent is
   "d L by d w", "git rebase". TTS reads `sin θ` or `dL/dw` badly.
 - Avoid filler ("now", "so") at the start of every sentence; vary rhythm.
 
-## Primary path: manim-voiceover with Kokoro
+## Engines: Kokoro (default) or Piper (opt-in)
 
-`scripts/kokoro_service.py` provides `KokoroService`, a manim-voiceover `SpeechService` that
-POSTs to an OpenAI-compatible `/v1/audio/speech` endpoint. It is on `PYTHONPATH` in the render
-image (and under `render.sh` on the host route). In the container, set
-`"narration": {"enabled": true}` in job.json: only then does the job get network access to the
-TTS server (as `host.docker.internal`) and the key.
+| | Kokoro (default) | Piper (opt-in) |
+|---|---|---|
+| Voice quality | natural, expressive | **lower**: flatter and more robotic |
+| Speed (4-core CPU, measured on the nucbox) | about 0.7x real time | about 12x real time |
+| Where it runs | a TTS server on the host (HTTP) | inside the render container, in-process |
+| Container network | bridge (to reach the server) | none |
+| Key | `KOKORO_API_KEY`, if the server needs one | none |
+| Voices | `af_heart` (default), `am_michael`, ... | `en_US-hfc_female-medium` (default), `en_US-lessac-medium`, ... |
+
+**Select Piper** with `"engine": "piper"` in job.json's `narration`, or `MANIM_TTS=piper` in the
+environment (job.json wins; unset means Kokoro). Scenes written with
+`self.set_speech_service(speech_service())` (`from narration_tts import speech_service`) and mux
+jobs follow the switch with no code change. A scene that calls `KokoroService()` directly is
+refused for a Piper job, with the fix.
+
+**Tell the user** whenever Piper speaks, before rendering and in the final report: Piper's voice
+is lower quality than Kokoro's; it is much faster. The render prints this as `NOTE for the user`,
+and `out/report.md` repeats it under "Narration". Prefer Kokoro for anything that will be
+published; Piper suits drafts, long scripts and quick iterations.
+
+**Piper voices** are pairs of files, `<voice>.onnx` and `<voice>.onnx.json`. The wrapper mounts one
+directory of them read-only into the container: `PIPER_VOICES_DIR`, or else the first of
+`~/.local/share/manim-video/piper-voices` (Windows: `%LOCALAPPDATA%\manim-video\piper-voices`)
+and `~/.local/share/agent-stack/piper-voices` that holds a voice. `narration.voice` (or
+`PIPER_VOICE`) picks the voice; a Kokoro voice name there falls back to the Piper default, so
+switching engines needs no other edit. To fetch a voice with the render image (free; from the
+rhasspy/piper-voices collection on Hugging Face):
+
+```bash
+mkdir -p ~/.local/share/manim-video/piper-voices
+docker run --rm --user "$(id -u):$(id -g)" -v ~/.local/share/manim-video/piper-voices:/piper-voices \
+  manim-video:local exec python3 -m piper.download_voices en_US-hfc_female-medium --data-dir /piper-voices
+```
+
+(PowerShell: drop `--user ...` and mount `"$env:LOCALAPPDATA\manim-video\piper-voices:/piper-voices"`.)
+On the host route (`render.sh`), Piper is a server at `PIPER_BASE_URL`
+(default `http://127.0.0.1:8881/v1`, OpenAI-compatible like Kokoro), unless `PIPER_VOICES_DIR` is
+set and the host Manim's Python has `piper-tts`.
+
+## Primary path: manim-voiceover
+
+`scripts/narration_tts.py` provides `speech_service()`, which returns the selected engine's
+manim-voiceover `SpeechService`: `KokoroService` (`scripts/kokoro_service.py`), which POSTs to an
+OpenAI-compatible `/v1/audio/speech` endpoint, or `PiperService` (`scripts/piper_service.py`).
+They are on `PYTHONPATH` in the render image (and under `render.sh` on the host route). In the
+container, set `"narration": {"enabled": true}` in job.json: only then does a Kokoro job get
+network access to the TTS server (as `host.docker.internal`) and the key. A Piper job gets
+neither; it gets the voice files.
 
 Keep the words in job.json (`narration.script`, `{"beats": [{"id": "intro", "text": "..."}]}`)
 and read them in the scene with `from narration_script import line`, then
@@ -36,11 +81,11 @@ length, and `out/report.md` checks it (`av_length`: AAC, within 0.1 s of the vid
 ```python
 from manim import *
 from manim_voiceover import VoiceoverScene
-from kokoro_service import KokoroService
+from narration_tts import speech_service
 
 class Explainer(VoiceoverScene):
     def construct(self):
-        self.set_speech_service(KokoroService())          # voice from KOKORO_VOICE, default af_heart
+        self.set_speech_service(speech_service())         # Kokoro (default) or Piper, per job.json
         with self.voiceover(text="Here is a circle of radius one.") as tracker:
             self.play(Create(circle), run_time=tracker.duration)
         with self.voiceover(text="Mark a point on it, then drop a line to the axis.") as tracker:
@@ -56,12 +101,14 @@ class Explainer(VoiceoverScene):
 - When the block's animations end before the speech, manim-voiceover waits for the speech to
   finish at the end of the block, so a sentence is never cut off.
 - Add `self.wait(0.3)` to `self.wait(1)` between blocks when a pause helps.
-- Options: `KokoroService(voice="am_michael", speed=1.0)`. List voices with
-  `curl -s $KOKORO_BASE_URL/audio/voices`.
+- Options: `speech_service(voice=..., speed=1.0)` passes through to the engine's service, e.g.
+  `KokoroService(voice="am_michael")` or `PiperService(voice="en_US-lessac-medium")`. List Kokoro
+  voices with `curl -s $KOKORO_BASE_URL/audio/voices`; Piper's are the files in its voice directory.
 - Clips are cached in `media/voiceovers/` (with `cache.json`); re-renders only synthesize
   sentences whose text changed. Delete nothing there by hand during iteration. The first render
-  of a long narrated scene is slow (Kokoro on CPU synthesizes each sentence); later ones reuse
-  the clips.
+  of a long narrated scene is slow with Kokoro (on CPU it synthesizes slower than real time);
+  later ones reuse the clips. Piper's clips (WAV) take a fraction of a second each. Switching the
+  engine or voice synthesizes everything once, as new clips.
 - Manim's own animation cache is different: reusing cached partial movies lets the picture drift
   from the audio by up to a frame per animation, so both routes pass `--disable_caching` for
   narrated renders. Leave it on.
@@ -85,7 +132,8 @@ muxes the clips onto the video and checks the audio. Write the scene as in step 
 
 1. Write `narration.json` (template: `templates/narration.json`): beat ids, text, optional
    per-beat `gap`.
-2. Synthesize and measure: `python3 "$SKILL_DIR/scripts/narrate_mux.py" tts narration.json`.
+2. Synthesize and measure: `python3 "$SKILL_DIR/scripts/narrate_mux.py" tts narration.json`
+   (`MANIM_TTS=piper` in front for Piper; `timeline.json` records the engine).
    This writes `audio/NN_<id>.wav` and `audio/timeline.json` with each beat's start, speech
    duration and slot. Unchanged beats are not re-synthesized.
 3. Time the scene from the timeline with `scripts/narration_timeline.py` (on `PYTHONPATH` under
@@ -115,13 +163,18 @@ muxes the clips onto the video and checks the audio. Write the scene as in step 
 | `KOKORO_MODEL` | `kokoro` | model name sent to the server |
 | `KOKORO_VOICE` | `af_heart` | voice id |
 | `KOKORO_API_KEY` | unset | optional; sent as `Authorization: Bearer` |
+| `MANIM_TTS` | `kokoro` | engine: `kokoro` or `piper` (job.json `narration.engine` wins) |
+| `PIPER_VOICE` | `en_US-hfc_female-medium` | Piper voice when `narration.voice` is not one |
+| `PIPER_VOICES_DIR` | see above | host directory of Piper voices (container: mounted read-only) |
+| `PIPER_BASE_URL` | `http://127.0.0.1:8881/v1` | host route only: a Piper server, when `PIPER_VOICES_DIR` is unset |
 
 The key is only ever read from the environment. Do not print it, echo it, write it into scene
 files, logs or reports, or pass it on a command line. In the container route,
 `render-in-container.sh` passes it to narrated jobs by name only (silent jobs never get it); if it
 is not set, it reads only the `KOKORO_API_KEY=` line from `KOKORO_ENV_FILE` (default
-`~/.config/agent-stack/gateway.env`, if readable). In job.json, `narration.voice` and
-`narration.kokoro.base_url`/`model` override the variables above.
+`~/.config/agent-stack/gateway.env`, if readable). In job.json, `narration.engine`,
+`narration.voice` and `narration.kokoro.base_url`/`model` override the variables above. Piper jobs
+never receive the Kokoro key.
 
 ## Checks specific to narration
 

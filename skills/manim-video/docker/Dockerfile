@@ -4,8 +4,9 @@
 # job.json, optional assets/) and scripts/render-in-container.sh runs this image on it through
 # docker/compose.yml. The contract is in references/container.md.
 #
-# Contents: Manim Community 0.22.1, manim-voiceover 0.4.0, the skill's helpers (KokoroService,
-# LayoutGuard, frames.py, qa_check.py, narrate_mux.py), ffmpeg/ffprobe, TeX Live 2023 (latex-base,
+# Contents: Manim Community 0.22.1, manim-voiceover 0.4.0, piper-tts 1.8.0 (the opt-in Piper narration
+# engine, run in-process; voices are mounted at run time, never baked in), the skill's helpers
+# (KokoroService, PiperService, LayoutGuard, frames.py, qa_check.py, narrate_mux.py), ffmpeg/ffprobe, TeX Live 2023 (latex-base,
 # latex-extra, fonts-recommended, science, tipa) with dvisvgm, Cairo/Pango with Noto fonts, Mesa
 # EGL/GL (llvmpipe on CPU, iris on an Intel iGPU) and Intel VA-API (iHD driver, vainfo).
 #

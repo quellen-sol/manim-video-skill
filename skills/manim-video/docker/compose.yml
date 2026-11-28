@@ -33,10 +33,15 @@ services:
       - KOKORO_BASE_URL
       - KOKORO_MODEL
       - KOKORO_VOICE
+      # Narration engine (kokoro, the default, or piper) and Piper voice; job.json wins.
+      # Piper jobs also get compose.piper.yml (voice files, read-only) and keep network none.
+      - MANIM_TTS
+      - PIPER_VOICE
     # The Kokoro server listens on the host; inside the container it is host.docker.internal.
     extra_hosts:
       - host.docker.internal:host-gateway
-    # none for silent jobs (no network at all); bridge for narration or extra pip requirements.
+    # none for silent and Piper-narrated jobs (no network at all); bridge for Kokoro narration or
+    # extra pip requirements.
     network_mode: ${MANIM_NETWORK:-none}
     volumes:
       - type: bind                  # job sources: read-only

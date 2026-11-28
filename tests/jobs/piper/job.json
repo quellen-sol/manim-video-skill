@@ -1,0 +1,14 @@
+{
+  "scene": "PiperNarrated",
+  "quality": "preview",
+  "narration": {
+    "enabled": true,
+    "engine": "piper",
+    "voice": "en_US-hfc_female-medium",
+    "script": {"beats": [
+      {"id": "circle", "text": "Here is a circle with a radius of two."},
+      {"id": "point", "text": "A point travels once around it."},
+      {"id": "done", "text": "And it is back where it started."}
+    ]}
+  }
+}

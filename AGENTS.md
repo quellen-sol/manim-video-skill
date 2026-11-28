@@ -28,6 +28,9 @@ When you change the skill:
   builds locally if there is none. Its path filters must cover every file in the source hash.
 - Defaults stay as they are unless measured better: 1080p60, Cairo, GPU off, serial
   (`workers` 1, `encoders` 1). Speed options and their measurements: `references/gpu-and-speed.md`.
+- Narration: Kokoro stays the default engine. Piper is opt-in (`narration.engine`, `MANIM_TTS`), runs
+  in-process in the container with no network, and every Piper render must tell the user its voice is
+  lower quality than Kokoro's (`narration_tts.PIPER_QUALITY_NOTE`, printed and in `report.md`).
 - `.gitattributes` keeps LF for everything except `.ps1`/`.cmd`/`.bat`; do not add CRLF files.
 - Re-run the checks: `python3 tests/validate_skill.py`, `python3 tests/test_wrapper.py` (wrapper and
   installer, no Docker; Windows path forms), `tests/test_container.sh` (end to end),

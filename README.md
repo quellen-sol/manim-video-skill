@@ -2,7 +2,8 @@
 
 One cross-agent [Agent Skill](https://agentskills.io) that makes short, intuitive explainer
 videos with [Manim Community](https://www.manim.community/) v0.22.1, optionally narrated with a
-local [Kokoro](https://github.com/remsky/Kokoro-FastAPI) TTS server.
+local [Kokoro](https://github.com/remsky/Kokoro-FastAPI) TTS server (the default) or, opt-in,
+[Piper](https://github.com/OHF-Voice/piper1-gpl): much faster, but a lower-quality voice.
 
 The skill makes the agent work in a loop rather than in one shot: **plan** a storyboard,
 **write** the scene, **render** a fast preview, **watch** it (extract stills and actually look at
@@ -27,7 +28,8 @@ manim-video-skill/
 │   ├── SKILL.md                    workflow and rules (spec-only frontmatter)
 │   ├── docker/                     Dockerfile (linux/amd64 and linux/arm64), requirements.in/.lock
 │   │                               (hash-pinned), manim_job.py (the in-container job runner),
-│   │                               compose.yml, compose.gpu.yml, compose.nvidia.yml (untested)
+│   │                               compose.yml, compose.gpu.yml, compose.nvidia.yml (untested),
+│   │                               compose.piper.yml (Piper voices, read-only)
 │   ├── .dockerignore               the build context is the skill directory
 │   ├── references/                 container.md (job contract, GPU, benchmarks), gpu-and-speed.md
 │   │                               (where render time goes, parallel sections, GPU and hardware
@@ -38,7 +40,8 @@ manim-video-skill/
 │   │                               render-in-container.sh / .ps1 shims, parallel_render.py,
 │   │                               check_env.sh, setup_env.sh, render.sh (host route), frames.py,
 │   │                               qa_check.py, manim_qa.py (LayoutGuard), geometry_qa.py
-│   │                               (GeometryGuard), kokoro_service.py, narration_script.py,
+│   │                               (GeometryGuard), narration_tts.py (Kokoro/Piper switch),
+│   │                               kokoro_service.py, piper_service.py, narration_script.py,
 │   │                               narrate_mux.py, narration_timeline.py, _env.sh, _ffbin.py
 │   └── templates/                  job.json, storyboard, review log, silent and narrated scenes,
 │                                   narration.json
@@ -46,7 +49,8 @@ manim-video-skill/
 └── tests/                          validate_skill.py, test_wrapper.py, test_container.sh,
                                     test_geometry.py, check_patterns.py, bench_gpu.sh,
                                     bench_parallel.sh, profile_render.sh (+ profile/), api_smoke.py,
-                                    jobs/ (smoke, narrated, mux, bench, geometry-old/fixed-unit-circle)
+                                    check_av_sync.py, jobs/ (smoke, narrated, mux, piper, bench,
+                                    geometry-old/fixed-unit-circle)
 ```
 
 ## Install
@@ -190,6 +194,50 @@ provides that name, and on Linux the compose file maps it to the host gateway. `
 - If the container cannot reach the host (a host firewall on Linux), set
   `MANIM_TTS_NETWORK=host` for narrated renders.
 
+### Narration with Piper (opt-in: much faster, lower quality)
+
+[Piper](https://github.com/OHF-Voice/piper1-gpl) is a second narration engine. **Its voice is
+lower quality than Kokoro's** (flatter and more robotic), but it is much faster: on the nucbox's
+4-core N150 it speaks about 12x faster than real time, against about 0.7x for Kokoro. Kokoro stays
+the default; the skill tells the user about the quality whenever Piper is used (the render prints
+a `NOTE for the user`, and `out/report.md` repeats it).
+
+- **Switch:** `"engine": "piper"` in job.json's `narration`, or `MANIM_TTS=piper` in the
+  environment (job.json wins). Scenes that use `speech_service()` (the narrated template does)
+  and mux-mode jobs follow the switch without code changes. Voice: `narration.voice` or
+  `PIPER_VOICE`, default `en_US-hfc_female-medium`; a Kokoro voice name falls back to it.
+- **No server, no network:** Piper (piper-tts 1.8.0, in the image) runs inside the render
+  container, so Piper jobs keep `network_mode: none` and get no key. The wrapper mounts a
+  directory of voice files read-only (`docker/compose.piper.yml`): `PIPER_VOICES_DIR`, or the
+  first of `~/.local/share/manim-video/piper-voices` (Windows:
+  `%LOCALAPPDATA%\manim-video\piper-voices`) and `~/.local/share/agent-stack/piper-voices` that
+  holds a voice. On the nucbox that is the Talk voices directory, used read-only; the Piper
+  service for Talk (`127.0.0.1:8881`, loopback only) is not involved.
+- **Voices** are `<voice>.onnx` plus `<voice>.onnx.json`. Fetch one with the image (free, from
+  rhasspy/piper-voices on Hugging Face):
+
+  ```bash
+  mkdir -p ~/.local/share/manim-video/piper-voices
+  docker run --rm --user "$(id -u):$(id -g)" -v ~/.local/share/manim-video/piper-voices:/piper-voices \
+    manim-video:local exec python3 -m piper.download_voices en_US-hfc_female-medium --data-dir /piper-voices
+  ```
+
+- **Check and try it:**
+
+  ```bash
+  skills/manim-video/scripts/render-in-container.sh --check --tts       # lists the Piper voices it finds
+  skills/manim-video/scripts/render-in-container.sh tests/jobs/piper    # copy it first; writes out/
+  MANIM_TTS=piper skills/manim-video/scripts/render-in-container.sh tests/jobs/mux
+  ```
+
+- **Host route** (`render.sh`): Piper is a server at `PIPER_BASE_URL` (default
+  `http://127.0.0.1:8881/v1`, OpenAI-compatible) unless `PIPER_VOICES_DIR` is set and the host
+  Manim's Python has piper-tts.
+- **Licences:** piper-tts is GPL-3.0-or-later. The image installs it as a separate package
+  (its source is in the wheel and at the project's repository); the skill's own code stays MIT.
+  Voice models are never in the image or this repository: they are mounted at run time and
+  carry their own licences (each voice's `MODEL_CARD` on Hugging Face).
+
 ### The published image (GHCR)
 
 `.github/workflows/image.yml` builds the image whenever a push to `main` changes what goes into
@@ -232,6 +280,7 @@ sets its own). `MANIM_PULL_FROM=none` turns pulling off, so a missing or stale i
 | Apple Silicon: the image build fails | pull the published `linux/arm64` image instead (`--pull`; built and smoke-rendered on arm64 Linux runners). As a slower fallback, build and run the amd64 image under emulation: set `DOCKER_DEFAULT_PLATFORM=linux/amd64` before `--build` and every render (UNTESTED) |
 | `--gpu` prints "rendering on the CPU" on macOS or Windows | expected: Docker Desktop gives Linux containers no GPU for this use (references/gpu-and-speed.md); the default Cairo renderer is CPU-only anyway |
 | narration: `cannot reach the TTS server` | is Kokoro answering on the host's port 8880 (`--check --tts`)? Linux: try `MANIM_TTS_NETWORK=host` |
+| `Piper narration needs voice files` | fetch a voice or set `PIPER_VOICES_DIR` (see "Narration with Piper"); `--check --tts` shows what it finds |
 
 ### What to test on a real Mac or Windows PC
 
@@ -240,7 +289,8 @@ sets its own). `MANIM_PULL_FROM=none` turns pulling off, so a missing or stale i
    (on Apple Silicon: natively for arm64).
 3. The smoke render: `tests/jobs/smoke` exits 0 and `out/report.md` says PASS.
 4. A silent example at preview quality (`examples/01-unit-circle`), and one final.
-5. Narration: Kokoro on the host, `--check --tts`, then `tests/jobs/narrated`.
+5. Narration: Kokoro on the host, `--check --tts`, then `tests/jobs/narrated`. Piper: fetch a
+   voice, then `tests/jobs/piper` (no TTS server needed).
 6. Windows: a job directory path with spaces; Ctrl-C during a render leaves no container
    behind (`docker ps -a`); the `.sh` shim from Git Bash.
 
@@ -286,9 +336,10 @@ warnings, and the measured geometry check: declared `concentric`/`symmetric`/`wi
 - **Least privilege:** runs as your uid:gid (the image refuses root), job sources read-only and
   only `out/` writable, read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, no
   network for silent jobs.
-- **Narration:** narrated jobs get the host's Kokoro as `host.docker.internal:8880` (Docker host
-  gateway) and `KOKORO_API_KEY` by name, read at run time from the environment or from
-  `~/.config/agent-stack/gateway.env`; never in the image, repo or logs.
+- **Narration:** Kokoro-narrated jobs get the host's Kokoro as `host.docker.internal:8880`
+  (Docker host gateway) and `KOKORO_API_KEY` by name, read at run time from the environment or
+  from `~/.config/agent-stack/gateway.env`; never in the image, repo or logs. Piper-narrated jobs
+  get no network and no key, only the voice files, read-only.
 - **GPU (opt-in, `"gpu": true` or `--gpu`):** `docker/compose.gpu.yml` passes `/dev/dri` only and
   joins the `video` and `render` groups (ids resolved with `getent` at run time). Measured on
   the nucbox's Intel N150 iGPU: it does not speed up rendering (Cairo is CPU-only; Manim's
@@ -323,8 +374,13 @@ it renders the same scene near-identically to the container (SSIM 0.999). Detail
 | `KOKORO_VOICE` | `af_heart` |
 | `KOKORO_API_KEY` | unset; read from the environment only, never written or printed |
 | `KOKORO_ENV_FILE` | `~/.config/agent-stack/gateway.env`; the container wrapper reads only the `KOKORO_API_KEY=` line from it when the variable is unset |
+| `MANIM_TTS` | `kokoro`; `piper` selects Piper (lower-quality voice, much faster) |
+| `PIPER_VOICE` | `en_US-hfc_female-medium` |
+| `PIPER_VOICES_DIR` | the first of `~/.local/share/manim-video/piper-voices` and `~/.local/share/agent-stack/piper-voices` that holds a voice |
+| `PIPER_BASE_URL` | `http://127.0.0.1:8881/v1` (host route only) |
 
-In a job, `job.json` `narration.voice` and `narration.kokoro.base_url`/`model` override these.
+In a job, `job.json` `narration.engine`, `narration.voice` and `narration.kokoro.base_url`/`model`
+override these.
 
 ## Examples (the test prompts)
 
@@ -354,8 +410,9 @@ run's numbers are in `examples/README.md`.
 ```bash
 python3 tests/validate_skill.py   # agentskills.io validator (skills-ref) + portability lint
 python3 tests/test_wrapper.py     # wrapper + installer, no Docker: Windows path forms, junction/copy logic
-tests/test_container.sh           # end to end: build, render, LaTeX, narration, parallel sections,
-                                  #   GPU, interrupt, no strays (~3 min)
+tests/test_container.sh           # end to end: build, render, LaTeX, narration (Kokoro and Piper,
+                                  #   with an audio/video sync check), parallel sections, GPU,
+                                  #   interrupt, no strays (~4 min)
 python3 tests/test_geometry.py    # geometry checker: unit tests + the old unit-circle layout must FAIL
 python3 tests/check_patterns.py   # renders every scene in references/scene-patterns.md (container;
                                   #   --route host for the host route)

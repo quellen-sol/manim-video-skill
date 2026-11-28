@@ -1,8 +1,8 @@
 ---
 name: manim-video
-description: Makes explanatory animated videos (math, computer science, ML, engineering) with Manim Community v0.22. Runs a mandatory plan, render, watch-the-frames, judge, fix loop and delivers a reviewed MP4, silent or with Kokoro TTS narration. Use when asked for an animation, animated diagram, explainer video or 3Blue1Brown-style visualisation.
+description: Makes explanatory animated videos (math, computer science, ML, engineering) with Manim Community v0.22. Runs a mandatory plan, render, watch-the-frames, judge, fix loop and delivers a reviewed MP4, silent or narrated (Kokoro TTS by default, or the faster but lower-quality Piper). Use when asked for an animation, animated diagram, explainer video or 3Blue1Brown-style visualisation.
 license: MIT
-compatibility: Needs Docker with the compose plugin (Docker Engine on Linux, Docker Desktop on macOS or Windows) and Python 3.9+ to run the wrapper; the bundled image (built on first use, amd64 or arm64) holds Manim Community 0.22.1, LaTeX, ffmpeg and the helpers. Fallback without Docker - a host Manim Community 0.22 install with LaTeX, ffmpeg and Python 3.11+. Narration needs an OpenAI-compatible TTS server such as Kokoro.
+compatibility: Needs Docker with the compose plugin (Docker Engine on Linux, Docker Desktop on macOS or Windows) and Python 3.9+ to run the wrapper; the bundled image (built on first use, amd64 or arm64) holds Manim Community 0.22.1, LaTeX, ffmpeg and the helpers. Fallback without Docker - a host Manim Community 0.22 install with LaTeX, ffmpeg and Python 3.11+. Narration needs an OpenAI-compatible TTS server such as Kokoro, or Piper voice files (Piper runs in the image).
 ---
 
 # Manim video
@@ -35,7 +35,7 @@ Every other path in this file is relative to `SKILL_DIR`.
 - **No root.** Install nothing with `sudo`. If a system package is truly required, stop and tell
   the user exactly what is missing.
 - **Secrets.** The TTS key, if any, comes from `KOKORO_API_KEY` in the environment. Never print
-  it, write it to a file, or put it in scene code.
+  it, write it to a file, or put it in scene code. Piper needs no key.
 
 ## Step 0: check the tools and ask about narration
 
@@ -49,6 +49,11 @@ Every other path in this file is relative to `SKILL_DIR`.
 2. **Ask the user before planning**, in one short message:
    - "Do you want spoken narration (Kokoro text-to-speech), or a silent video?"
    - Only if unclear from the request: audience, depth, target length.
+
+   Kokoro is the narration voice unless the user asks for Piper (or for much faster narration).
+   Then tell them plainly before planning: **"Piper's voice is lower quality than Kokoro's
+   (flatter and more robotic). It is much faster: about 12x real time, against about 0.7x for
+   Kokoro on a 4-core CPU."** Use Piper only if they still want it (see Narration).
 
    If the user does not answer, or nobody can answer (an unattended run), use the defaults and
    say so in the final report: **silent**, newcomer audience with high-school maths, intuitive
@@ -224,7 +229,7 @@ This writes `out/<Scene>-final.mp4` (1920x1080 at 60 fps), checks it (including 
 and, if narrated, the audio) and extracts 8 evenly spaced stills. Look at the final contact sheet once more, and open 2 or 3 of its frames at full size (high
 resolution can reveal thin strokes or tiny text that the preview hid). If the final shows a bug,
 go back to Step 6 (it counts as an iteration) and render the final again. Then deliver: the
-absolute path of `out/<Scene>-final.mp4`, its duration and resolution, and the final report from `review.md`: assumptions (including the narration choice), the
+absolute path of `out/<Scene>-final.mp4`, its duration and resolution, and the final report from `review.md`: assumptions (including the narration choice; if Piper spoke, that its voice is lower quality than Kokoro's), the
 storyboard in one paragraph, iterations used, bugs found and fixed, what was checked
 (automated and visual), rubric scores, and known limitations.
 
@@ -234,11 +239,19 @@ storyboard in one paragraph, iterations used, bugs found and fixed, what was che
   second, sentences under 20 words. The voice says *why*; the screen shows *what*. Do not put
   the narration on screen as text.
 - In job.json set `"narration": {"enabled": true, "voice": "af_heart"}` and put the sentences in
-  `narration.script` as `{"beats": [{"id": "intro", "text": "..."}]}`. Only narrated jobs get
-  network access (to the TTS server, as `host.docker.internal`) and the key; the wrapper passes
-  `KOKORO_API_KEY` by name and never prints it.
-- Use manim-voiceover with the bundled Kokoro service (`templates/scene_narrated.py`):
-  `self.set_speech_service(KokoroService())`, then animate inside
+  `narration.script` as `{"beats": [{"id": "intro", "text": "..."}]}`. Only Kokoro-narrated jobs
+  get network access (to the TTS server, as `host.docker.internal`) and the key; the wrapper
+  passes `KOKORO_API_KEY` by name and never prints it.
+- **Engine: Kokoro by default; Piper is opt-in.** For Piper set `"engine": "piper"` in
+  `narration` (or `MANIM_TTS=piper` in the environment; job.json wins) and a Piper voice such
+  as `"voice": "en_US-hfc_female-medium"` (a Kokoro name like `af_heart` falls back to that
+  default). Piper runs inside the container on the host's voice files, mounted read-only, with no
+  network and no key. **Whenever Piper speaks, tell the user its voice is lower quality than
+  Kokoro's**, before rendering and again in the final report; the render prints this note and
+  `out/report.md` repeats it under "Narration".
+- Use manim-voiceover with the bundled speech services (`templates/scene_narrated.py`):
+  `self.set_speech_service(speech_service())` (`from narration_tts import speech_service`;
+  it returns `KokoroService` or `PiperService`, as the engine setting says), then animate inside
   `with self.voiceover(text=line("intro")) as tracker:` (`from narration_script import line`
   reads the words from job.json) using `run_time=tracker.duration`, so the animation follows
   the audio. Use one `voiceover` block per clause that has its own visual change, rather than
@@ -259,7 +272,7 @@ storyboard in one paragraph, iterations used, bugs found and fixed, what was che
 | `scripts/render-in-container.sh` | **the renderer**: job dir in, `out/` with video, report, stills; `--frames`, `--still K`, `--doctor`, `--pull`, `--build`, `--check` |
 | `scripts/render-in-container.ps1`, `scripts/render_in_container.py` | the same renderer from Windows PowerShell; the cross-platform Python it all runs |
 | `scripts/parallel_render.py` | opt-in parallel sections (`"workers": N`), run for you in the container |
-| `docker/` | the image (`Dockerfile`, amd64 and arm64, pinned `requirements.lock`), `compose.yml`, the opt-in `compose.gpu.yml` (Linux `/dev/dri`) and `compose.nvidia.yml` (untested) |
+| `docker/` | the image (`Dockerfile`, amd64 and arm64, pinned `requirements.lock`), `compose.yml`, the opt-in `compose.gpu.yml` (Linux `/dev/dri`) and `compose.nvidia.yml` (untested), `compose.piper.yml` (Piper voices, read-only; added for Piper jobs) |
 | `scripts/check_env.sh` | read-only check of the container route (`--host`: host route; `--gpu`; `--tts`; `--fonts`) |
 | `scripts/setup_env.sh` | pulls or builds the image (`--host`: the host-route venv) |
 | `scripts/render.sh` | host route only: `preview`, `final` or `still` with a host-native Manim |
@@ -267,7 +280,8 @@ storyboard in one paragraph, iterations used, bugs found and fixed, what was che
 | `scripts/frames.py` | stills (run for you in the container): per animation, evenly spaced, at times, per hold or subtitle cue |
 | `scripts/manim_qa.py` | `LayoutGuard` scene mixin: clipped, unsafe, off-screen, overlapping and crossed text, leftovers |
 | `scripts/geometry_qa.py` | `GeometryGuard` scene mixin: measured `concentric`, `symmetric`, `within_margin`, `centered_in` rules |
-| `scripts/kokoro_service.py`, `scripts/narration_script.py` | `KokoroService` for manim-voiceover; `line(id)` reads narration from job.json |
+| `scripts/narration_tts.py` | the engine switch: `speech_service()` (Kokoro or Piper), synthesis for both, the Piper quality note |
+| `scripts/kokoro_service.py`, `scripts/piper_service.py`, `scripts/narration_script.py` | `KokoroService` and `PiperService` for manim-voiceover; `line(id)` reads narration from job.json |
 | `scripts/narrate_mux.py`, `scripts/narration_timeline.py` | narration fallback: WAV per beat, timeline, mux |
 | `references/api-cheatsheet.md` | Manim Community API, ManimGL translation table |
 | `references/scene-patterns.md` | reusable patterns for common explainer subjects |

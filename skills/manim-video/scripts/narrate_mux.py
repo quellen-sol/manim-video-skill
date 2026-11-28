@@ -16,8 +16,12 @@ timeline.json and gives every beat exactly `slot` seconds (see references/narrat
 Step 2, after rendering: lay the clips on the video's timeline.
   narrate_mux.py mux VIDEO TIMELINE.json [--out OUT.mp4] [--offset SECONDS]
 
-Settings: KOKORO_BASE_URL [http://127.0.0.1:8880/v1], KOKORO_MODEL [kokoro], KOKORO_VOICE [af_heart],
-KOKORO_API_KEY (optional; read from the environment, never printed). Needs ffmpeg and ffprobe.
+Engine: MANIM_TTS = kokoro (the default) | piper (much faster, lower-quality voice; see narration_tts.py).
+Kokoro: KOKORO_BASE_URL [http://127.0.0.1:8880/v1], KOKORO_MODEL [kokoro], KOKORO_VOICE [af_heart],
+KOKORO_API_KEY (optional; read from the environment, never printed).
+Piper: PIPER_VOICE [en_US-hfc_female-medium]; in-process on the voice files in PIPER_VOICES_DIR when set
+(the render container), else the Piper server at PIPER_BASE_URL [http://127.0.0.1:8881/v1].
+Needs ffmpeg and ffprobe.
 """
 
 from __future__ import annotations
@@ -29,10 +33,9 @@ import os
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
+import narration_tts
 from _ffbin import tool
 
 
@@ -42,20 +45,16 @@ def duration_of(path: Path) -> float:
     return float(out.stdout.strip())
 
 
-def synthesize(text: str, dest: Path, voice: str, model: str, base_url: str, speed: float) -> None:
-    body = json.dumps({"model": model, "input": text, "voice": voice, "response_format": "wav",
-                       "speed": speed}).encode()
-    headers = {"Content-Type": "application/json"}
-    if os.environ.get("KOKORO_API_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["KOKORO_API_KEY"]
-    req = urllib.request.Request(f"{base_url.rstrip('/')}/audio/speech", data=body, headers=headers)
+def synthesize(text: str, dest: Path, engine: str, voice: str, model: str, base_url: str, speed: float) -> None:
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            audio = resp.read()
-    except (urllib.error.URLError, TimeoutError) as exc:
-        sys.exit(f"narrate_mux.py: TTS request to {base_url} failed: {exc}")
-    if len(audio) < 100:
-        sys.exit(f"narrate_mux.py: TTS returned {len(audio)} bytes for {text[:50]!r}")
+        if engine == "piper":
+            audio = narration_tts.piper_wav(text, voice=voice, speed=speed, timeout=180)
+        else:
+            audio = narration_tts.openai_speech(base_url, model=model, voice=voice, text=text, fmt="wav",
+                                                speed=speed, api_key=os.environ.get("KOKORO_API_KEY"),
+                                                timeout=180, label="Kokoro TTS")
+    except narration_tts.TTSError as exc:
+        sys.exit(f"narrate_mux.py: {exc}")
     dest.write_bytes(audio)
 
 
@@ -63,9 +62,17 @@ def cmd_tts(args) -> None:
     spec = json.loads(args.narration.read_text())
     out_dir = (args.out_dir or args.narration.parent / "audio").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    voice = os.environ.get("KOKORO_VOICE", "af_heart")
-    model = os.environ.get("KOKORO_MODEL", "kokoro")
-    base = os.environ.get("KOKORO_BASE_URL", "http://127.0.0.1:8880/v1")
+    try:
+        engine = narration_tts.engine()
+    except narration_tts.TTSError as exc:
+        sys.exit(f"narrate_mux.py: {exc} (MANIM_TTS)")
+    if engine == "piper":
+        voice, model, base = narration_tts.piper_voice_name(), "piper", ""
+        print(f"narrate_mux.py: Piper TTS, voice {voice}. {narration_tts.PIPER_QUALITY_NOTE}")
+    else:
+        voice = os.environ.get("KOKORO_VOICE", "af_heart")
+        model = os.environ.get("KOKORO_MODEL", "kokoro")
+        base = os.environ.get("KOKORO_BASE_URL", narration_tts.DEFAULT_KOKORO_BASE_URL)
     speed = float(spec.get("speed", 1.0))
     lead_in, default_gap = float(spec.get("lead_in", 0.5)), float(spec.get("gap", 0.6))
     old = {}
@@ -80,14 +87,14 @@ def cmd_tts(args) -> None:
         digest = hashlib.sha256(f"{model}|{voice}|{speed}|{text}".encode()).hexdigest()[:12]
         dest = out_dir / f"{i:02d}_{bid}.wav"
         if not (dest.exists() and old.get(bid, {}).get("hash") == digest):
-            synthesize(text, dest, voice, model, base, speed)
+            synthesize(text, dest, engine, voice, model, base, speed)
             print(f"tts: {dest.name}")
         d = duration_of(dest)
         slot = d + float(beat.get("gap", default_gap))
         beats.append({"id": bid, "file": dest.name, "text": text, "hash": digest,
                       "duration": round(d, 3), "start": round(t, 3), "slot": round(slot, 3)})
         t += slot
-    timeline = {"lead_in": lead_in, "total": round(t, 3), "voice": voice, "beats": beats}
+    timeline = {"lead_in": lead_in, "total": round(t, 3), "engine": engine, "voice": voice, "beats": beats}
     (out_dir / "timeline.json").write_text(json.dumps(timeline, indent=2) + "\n")
     print(f"narrate_mux.py: {len(beats)} clips, narration ends at {t:.1f}s -> {out_dir / 'timeline.json'}")
     for b in beats:

@@ -4,14 +4,17 @@
 #
 # Usage: check_env.sh [--host] [--gpu] [--tts] [--fonts]
 #   (default) the container route: Docker, the compose plugin, the render image (present and
-#            built from these sources), Manim/LaTeX/voiceover inside it, and Kokoro reachable
-#            both from the host and from a container (host.docker.internal)
+#            built from these sources), Manim/LaTeX/voiceover inside it, Kokoro reachable
+#            both from the host and from a container (host.docker.internal), and the opt-in Piper
+#            engine (piper-tts in the image, voice files on the host)
 #   --host   also the host route (fallback): host Manim, Python, LaTeX, dvisvgm, ffmpeg/ffprobe
 #   --gpu    also the GPU inside the container: /dev/dri, OpenGL (EGL) device, VA-API H.264 encode
-#   --tts    also synthesize one short test clip with Kokoro (from the host)
+#   --tts    also synthesize one short test clip with Kokoro (from the host); with --host, also
+#            check the Piper server at PIPER_BASE_URL
 #   --fonts  list the font families inside the image (with --host: on the host)
 # Exit status: 0 if silent rendering works on the container route (or on the host route with
-# --host and no Docker), 1 if not. Narration and GPU problems are reported as WARN.
+# --host and no Docker), 1 if not. Narration and GPU problems are reported as WARN; the opt-in
+# Piper engine only as INFO.
 set -uo pipefail
 # shellcheck source=_env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/_env.sh"
@@ -27,7 +30,7 @@ for a in "$@"; do
     *) echo "check_env.sh: unknown option $a" >&2; exit 2 ;;
   esac
 done
-CFAILS=0; HFAILS=0; WARNS=0; NARR=""; CONTAINER_OK=0; HOST_OK=0
+CFAILS=0; HFAILS=0; WARNS=0; NARR=""; CONTAINER_OK=0; HOST_OK=0; PIPER_IMG=""
 ok()    { printf '  OK    %s\n' "$*"; }
 warn()  { printf '  WARN  %s\n' "$*"; WARNS=$((WARNS+1)); }
 cfail() { printf '  FAIL  %s\n' "$*"; CFAILS=$((CFAILS+1)); }
@@ -56,6 +59,7 @@ else
     case "$MV" in *"v$MANIM_VERSION"*) ok "image: $MV" ;; *) cfail "image: manim ${MV:-did not run}" ;; esac
     LX="$(printf '%s\n' "$REPORT" | sed -n 's/^latex *//p')"; DV="$(printf '%s\n' "$REPORT" | sed -n 's/^dvisvgm *//p')"
     [ -n "$LX" ] && [ -n "$DV" ] && ok "image: LaTeX ($LX) + $DV" || cfail "image: LaTeX or dvisvgm missing"
+    PIPER_IMG="$(printf '%s\n' "$REPORT" | sed -n 's/^piper *//p')"
     VO="$(printf '%s\n' "$REPORT" | sed -n 's/^voiceover *//p')"
     [ -n "$VO" ] && ok "image: manim-voiceover $VO" || { warn "image: manim-voiceover missing"; NARR="fallback only"; }
     ok "image: $(printf '%s\n' "$REPORT" | sed -n 's/^fonts *//p') (default text font)"
@@ -150,11 +154,36 @@ if [ $TTS_TEST -eq 1 ] && [ "$CODE" = 200 ]; then
   rm -f "$TMP"
 fi
 
+echo "[narration, opt-in: Piper (MANIM_TTS=piper or job.json \"narration.engine\": \"piper\")]"
+info "Piper's voice is lower quality than Kokoro's; it is much faster. Kokoro stays the default."
+PIPER_STATE="not set up"
+case "$PIPER_IMG" in [0-9]*) ok "image: piper-tts $PIPER_IMG" ;; *) [ $CONTAINER_OK -eq 1 ] && info "image: piper-tts missing (update the image: setup_env.sh)" ;; esac
+if [ -n "${PIPER_VOICES_DIR:-}" ]; then PDIRS=("$PIPER_VOICES_DIR")
+else PDIRS=("$MANIM_VIDEO_HOME/piper-voices" "$HOME/.local/share/agent-stack/piper-voices"); fi
+PDIR=""; PVOICES=""
+for d in "${PDIRS[@]}"; do
+  PVOICES="$(for f in "$d"/*.onnx; do [ -f "$f" ] && [ -f "$f.json" ] && basename "$f" .onnx; done 2>/dev/null | tr '\n' ' ')"
+  if [ -n "$PVOICES" ]; then PDIR="$d"; break; fi
+done
+if [ -n "$PDIR" ]; then
+  ok "Piper voices in $PDIR: $PVOICES(mounted read-only; Piper jobs get no network)"
+  case " $PVOICES" in *" $PIPER_VOICE "*) PIPER_STATE="READY (voice $PIPER_VOICE)" ;;
+    *) info "default Piper voice $PIPER_VOICE is not there: set PIPER_VOICE or narration.voice"; PIPER_STATE="voice $PIPER_VOICE missing" ;; esac
+  case "$PIPER_IMG" in [0-9]*) ;; *) PIPER_STATE="image lacks piper-tts" ;; esac
+else
+  info "no Piper voice files in ${PDIRS[*]} (only needed for MANIM_TTS=piper; references/narration.md)"
+fi
+if [ $HOST -eq 1 ] && [ $TTS_TEST -eq 1 ]; then
+  PCODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$PIPER_BASE_URL/models" 2>/dev/null)"
+  if [ "$PCODE" = 200 ]; then ok "Piper server for the host route reachable ($PIPER_BASE_URL/models -> 200)"
+  else info "no Piper server at $PIPER_BASE_URL (host route only; ${PCODE:-no answer})"; fi
+fi
+
 echo
 if [ $CONTAINER_OK -eq 1 ]; then
   echo "RESULT: READY on the container route ($WARNS warn). Render with scripts/render-in-container.sh JOB_DIR."
   [ $HOST -eq 1 ] && { [ $HOST_OK -eq 1 ] && echo "        Host route (render.sh) also ready." || echo "        Host route (render.sh) NOT ready: see the FAIL lines above."; }
-  echo "        Narration: ${NARR:-READY (manim-voiceover + Kokoro)}."
+  echo "        Narration: ${NARR:-READY (manim-voiceover + Kokoro)}. Piper (opt-in): $PIPER_STATE."
   exit 0
 fi
 if [ $HOST -eq 1 ] && [ $HOST_OK -eq 1 ]; then

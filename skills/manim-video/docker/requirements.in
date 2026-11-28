@@ -1,2 +1,4 @@
 manim==0.22.1
 manim-voiceover==0.4.0
+# Piper TTS, opt-in narration engine (runs in-process; voices are mounted at run time)
+piper-tts==1.8.0

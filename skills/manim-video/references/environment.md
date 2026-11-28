@@ -22,7 +22,8 @@ Check: `scripts/check_env.sh` (add `--host`, `--gpu`, `--tts`, `--fonts`).
 | TeX Live 2023, dvisvgm 3.2.1 | in the image | system packages (installed by the owner) |
 | ffmpeg 6.1.1 | in the image | system package (works; see container.md); a static build in `~/.local/share/manim-video/bin` is only a fallback |
 | Cairo 1.18, Pango 1.52 | in the image | system `libcairo2-dev`, `libpango1.0-dev` |
-| Kokoro TTS | `host.docker.internal:8880` | `127.0.0.1:8880` |
+| Kokoro TTS (default) | `host.docker.internal:8880` | `127.0.0.1:8880` |
+| Piper TTS (opt-in, lower quality) | in the image (piper-tts 1.8.0), voices mounted read-only, no network | a Piper server at `127.0.0.1:8881` (`PIPER_BASE_URL`) |
 
 The same scene rendered by both routes gives near-identical video (SSIM 0.99, see
 [container.md](container.md)); both use the same Python packages and the same Ubuntu library
@@ -45,7 +46,9 @@ with the venv's `manim` (or `manim` on `PATH`):
 - Then check and look: `python3 scripts/qa_check.py <video> [--expect-audio | --expect-silent]`
   and `python3 scripts/frames.py <video> --anims --mid` (or `--count`, `--at`, `--cues`).
 - Narration: the scene calls Kokoro at `KOKORO_BASE_URL` (default `http://127.0.0.1:8880/v1`)
-  directly. `KOKORO_API_KEY` comes from your environment only.
+  directly. `KOKORO_API_KEY` comes from your environment only. With `MANIM_TTS=piper` (opt-in,
+  lower-quality voice) a scene using `speech_service()` calls the Piper server at `PIPER_BASE_URL`
+  (default `http://127.0.0.1:8881/v1`) instead, and `render.sh` prints the quality note.
 
 ### Installing the host route
 
@@ -78,3 +81,5 @@ waits for TTS of every sentence (minutes on a CPU Kokoro); later renders reuse t
 | `PREVIEW_QUALITY`, `FINAL_QUALITY` | `l`, `h` | host route: render qualities |
 | `FFMPEG`, `FFPROBE` | unset | host route: explicit binary paths for the helpers |
 | `KOKORO_BASE_URL`, `KOKORO_MODEL`, `KOKORO_VOICE`, `KOKORO_API_KEY` | see [narration.md](narration.md) | narration (job.json wins in the container) |
+| `MANIM_TTS` | `kokoro` | narration engine, `kokoro` or `piper` (job.json `narration.engine` wins) |
+| `PIPER_VOICES_DIR`, `PIPER_VOICE`, `PIPER_BASE_URL` | see [narration.md](narration.md) | Piper narration: voice files (container), voice, server (host route) |

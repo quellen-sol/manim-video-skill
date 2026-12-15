@@ -2,7 +2,7 @@
 # Check that everything the manim-video skill needs is present. Read-only; installs nothing
 # (it may run short-lived containers with --rm).
 #
-# Usage: check_env.sh [--host] [--gpu] [--tts] [--fonts]
+# Usage: check_env.sh [--host] [--gpu] [--tts] [--fonts] [--job JOB_DIR]
 #   (default) the container route: Docker, the compose plugin, the render image (present and
 #            built from these sources), Manim/LaTeX/voiceover inside it, Kokoro reachable
 #            both from the host and from a container (host.docker.internal), and the opt-in Piper
@@ -12,6 +12,9 @@
 #   --tts    also synthesize one short test clip with Kokoro (from the host); with --host, also
 #            check the Piper server at PIPER_BASE_URL
 #   --fonts  list the font families inside the image (with --host: on the host)
+#   --job DIR  check the TTS server that job will use (its job.json narration.kokoro.base_url and
+#            model, and narration.voice), instead of KOKORO_BASE_URL or the local default; use it when
+#            the TTS server runs on another machine
 # Exit status: 0 if silent rendering works on the container route (or on the host route with
 # --host and no Docker), 1 if not. Narration and GPU problems are reported as WARN; the opt-in
 # Piper engine only as INFO.
@@ -19,17 +22,38 @@ set -uo pipefail
 # shellcheck source=_env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/_env.sh"
 
-HOST=0; GPU=0; TTS_TEST=0; FONTS=0
-for a in "$@"; do
-  case "$a" in
+HOST=0; GPU=0; TTS_TEST=0; FONTS=0; JOBDIR=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --host) HOST=1 ;;
     --gpu) GPU=1 ;;
     --tts) TTS_TEST=1 ;;
     --fonts) FONTS=1 ;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "check_env.sh: unknown option $a" >&2; exit 2 ;;
+    --job) [ $# -ge 2 ] || { echo "check_env.sh: --job needs a job directory" >&2; exit 2; }
+           JOBDIR="$2"; shift ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "check_env.sh: unknown option $1" >&2; exit 2 ;;
   esac
+  shift
 done
+if [ -n "$JOBDIR" ]; then
+  [ -f "$JOBDIR/job.json" ] || { echo "check_env.sh: no job.json in $JOBDIR" >&2; exit 2; }
+  # The job's own TTS settings win, as they do in a render (host.docker.internal is this host).
+  JOBTTS="$(python3 - "$JOBDIR/job.json" <<'PY'
+import json, sys
+n = json.load(open(sys.argv[1])).get("narration") or {}
+n = n if isinstance(n, dict) else {}
+k = n.get("kokoro") or {}
+url = str(k.get("base_url") or "").replace("//host.docker.internal", "//127.0.0.1")
+print(url); print(k.get("model") or ""); print(n.get("voice") or "")
+PY
+)" || { echo "check_env.sh: cannot read $JOBDIR/job.json" >&2; exit 2; }
+  J_URL="$(printf '%s\n' "$JOBTTS" | sed -n 1p)"; J_MODEL="$(printf '%s\n' "$JOBTTS" | sed -n 2p)"
+  J_VOICE="$(printf '%s\n' "$JOBTTS" | sed -n 3p)"
+  [ -n "$J_URL" ] && KOKORO_BASE_URL="$J_URL"
+  [ -n "$J_MODEL" ] && KOKORO_MODEL="$J_MODEL"
+  [ -n "$J_VOICE" ] && KOKORO_VOICE="$J_VOICE"
+fi
 CFAILS=0; HFAILS=0; WARNS=0; NARR=""; CONTAINER_OK=0; HOST_OK=0; PIPER_IMG=""
 ok()    { printf '  OK    %s\n' "$*"; }
 warn()  { printf '  WARN  %s\n' "$*"; WARNS=$((WARNS+1)); }

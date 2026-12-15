@@ -8,7 +8,7 @@ Commands are for the container route (`R` = `scripts/render-in-container.sh`); h
 equivalents are in brackets.
 
 1. `out/report.md` [`render.sh` output]: confirm `LayoutGuard: active` [`layout guard active`],
-   then read every `LAYOUT` line (`CLIPPED`, `UNSAFE`, `OFFSCREEN`, `OVERLAP`, `CROSSED`, `END`)
+   then read every `LAYOUT` line (`CLIPPED`, `UNSAFE`, `OFFSCREEN`, `OVERLAP`, `CROSSED`, `TEXT`, `MORPH`, `END`)
    and every `NARRATION` line.
 2. The checks in `out/report.md` [`qa_check.py VIDEO [--expect-audio | --expect-silent]`]: every
    FAIL is a bug; every WARN needs either a fix or a one-line explanation in `review.md`.
@@ -67,6 +67,13 @@ The per-animation measurements are in `out/geometry.json` (host route:
       frames and the extremes of a `ValueTracker` sweep).
 - [ ] Groups are balanced on screen; no large empty half of the frame while the other is crowded.
 - [ ] Zones are respected: titles in the title band, formulas in their panel.
+- [ ] No near-misses: labels closer than about 0.15 units to each other or to a line read as
+      touching at full size, though the guard reports only real overlaps. Look for tick labels
+      (−1/8 and −1/18), adjacent axis labels and labels placed next to a moving pointer.
+- [ ] Text in boxes is not visibly smaller than its neighbours: a box sized to fit a long label
+      shrinks it; shorten the label or size every box to the longest one.
+- [ ] Highlight boxes around one term inside a formula do not touch the neighbouring glyphs
+      (open a full-size frame; prefer a `Brace` or underline for one term).
 
 ## 2. Text and maths
 
@@ -76,6 +83,13 @@ The per-animation measurements are in `out/geometry.json` (host route:
 - [ ] Spelling and maths are correct (values in readouts match the picture: sin 30° = 0.50).
 - [ ] No sentence-length text where a label would do; at most two lines per text object.
 - [ ] `Text` and `MathTex` are not mixed for the same symbol.
+- [ ] No ASCII hyphen as a minus sign, no e-notation and no literal `_` or `^` in `Text`
+      (`LAYOUT ... TEXT` lines), including numbers formatted at render time; variables such as l
+      are in `MathTex`, so they cannot read as I.
+- [ ] No text morph lasts more than about 1.5 s (`LAYOUT ... MORPH`): look at a full-size frame in
+      the middle of each `Transform` between labels, not only before and after.
+- [ ] Every number on screen matches the narration and the computation behind it, with the same
+      rounding (keep a `verification.md` when the video shows computed or measured values).
 
 ## 3. Lifecycle
 
@@ -99,6 +113,8 @@ The per-animation measurements are in `out/geometry.json` (host route:
 - [ ] Speed: a sweep the viewer should follow takes 3 s or more; nothing important happens in
       under 0.5 s.
 - [ ] Total length matches the storyboard (within about 20 %).
+- [ ] Data images and simulation movies have enough contrast to see the motion (a bright core
+      can saturate the colour map and hide everything else).
 
 ## 5. Colour
 

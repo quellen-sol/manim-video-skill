@@ -44,7 +44,7 @@ cp -r "$ROOT/tests/jobs/smoke" "$ROOT/tests/jobs/narrated" "$ROOT/tests/jobs/mux
 # Containers of THIS test's jobs (other renders may run concurrently and are not counted).
 own_containers() {
   docker ps -a --filter label=com.docker.compose.service=manim --format '{{.Label "com.docker.compose.project"}}' \
-    | grep -cE '^manim-(smoke|smoke-gpu|smoke-par|smoke-enc|smoke-int|trap-[a-z]+-[12]|narrated|narrated-piper|mux|mux-piper|piper|gl|doctor)-[0-9]+-[0-9]+$' || true
+    | grep -cE '^manim-(smoke|smoke-gpu|smoke-par|smoke-enc|smoke-int|trap-[a-z]+-[12]|narrated|narrated-piper|mux|mux-piper|piper|gl|doctor|ch[12]|long-join|ch1-small)-[0-9]+-[0-9]+$' || true
 }
 networks_before="$(docker network ls -q | sort | tr '\n' ' ')"
 
@@ -183,6 +183,52 @@ sleep 3; kill -TERM "$pid"; wait "$pid"; rc=$?
 sleep 2
 [ $rc -eq 130 ] && [ "$(docker ps -a --format '{{.Names}}' | grep -c 'manim-smoke-int-')" -eq 0 ] \
   && pass "SIGTERM mid-render: exit 130, container removed" || fail "interrupt: exit $rc, $(docker ps -a --format '{{.Names}}' | grep -c 'manim-smoke-int-') container(s) left"
+
+# 7b. long videos: shared directory, Text lint, narration lint, --join, --small
+L="$WORK/long"; mkdir -p "$L/shared" "$L/ch1" "$L/ch2" "$L/lint"
+printf 'TITLE = "from shared"\n' > "$L/shared/teststyle.py"
+for c in ch1 ch2; do
+  cp "$ROOT/tests/jobs/smoke/scene.py" "$L/$c/scene.py"
+  python3 - "$L/$c/scene.py" "$c" <<'PY'
+import sys
+p, c = sys.argv[1], sys.argv[2]
+s = open(p).read().replace("from manim import *", "from manim import *\nfrom teststyle import TITLE", 1)
+s = s.replace('Text("Container smoke test", font_size=44)', 'Text(TITLE + " " + "' + c + '", font_size=44)', 1)
+if c == "ch1":
+    s = s.replace("        self.wait(1)\n", '        slip = Text("E = -0.32", font_size=30).to_edge(DOWN, buff=0.8)\n'
+                  '        sci = Text("err 1.6e+00", font_size=30).to_edge(DOWN, buff=0.8)\n'
+                  "        self.play(FadeIn(slip))\n        self.play(ReplacementTransform(slip, sci), run_time=3)\n"
+                  "        self.play(FadeOut(sci))\n        self.wait(1)\n", 1)
+open(p, "w").write(s)
+PY
+  printf '{"scene": "Smoke", "quality": "preview", "shared": "../shared"}\n' > "$L/$c/job.json"
+  out="$("$R" "$L/$c" 2>&1)"; rc=$?
+  [ $rc -eq 0 ] && grep -q "shared $L/shared (read-only)" <<<"$out" && pass "shared directory: $c imports from it (exit 0)" \
+    || fail "shared directory: $c exit $rc"
+done
+grep -q "TEXT Text('E = -0.32'): ASCII hyphen" "$L/ch1/out/report.md" && pass "Text lint: ASCII minus reported as LAYOUT TEXT" \
+  || fail "Text lint: no TEXT line in ch1 report"
+grep -q "TEXT Text('err 1.6e+00'): e-notation" "$L/ch1/out/report.md" && pass "Text lint: e-notation reported" \
+  || fail "Text lint: no e-notation line in ch1 report"
+grep -q "MORPH ReplacementTransform from Text('E = -0.32') to Text('err 1.6e+00') runs 3.0 s" "$L/ch1/out/report.md" \
+  && pass "slow text morph reported as LAYOUT MORPH" || fail "no MORPH line in ch1 report"
+cp "$ROOT/tests/jobs/smoke/scene.py" "$L/lint/scene.py"
+printf 'from narration_script import line\nX = line("missing_beat")\n' >> "$L/lint/scene.py"
+printf '{"scene": "Smoke", "narration": {"enabled": true, "script": {"beats": [{"id": "intro", "text": "Hello."}]}}}\n' > "$L/lint/job.json"
+out="$("$R" "$L/lint" 2>&1)"; rc=$?
+[ $rc -eq 2 ] && grep -q "missing_beat" <<<"$out" && [ ! -e "$L/lint/out/render.log" ] \
+  && pass "narration lint: missing beat id stops the render before it starts (exit 2)" || fail "narration lint: exit $rc"
+rm -rf "${L:?}/lint"
+out="$("$R" --join "$L" "$L/ch1" "$L/ch2" --quality preview --small 0.1 2>&1)"; rc=$?
+[ $rc -eq 0 ] && [ -s "$L/out/joined.mp4" ] && grep -q "Result: \*\*PASS\*\*\|Result: \*\*WARN\*\*" "$L/out/join/join-report.md" \
+  && pass "--join: joined.mp4 and join-report.md ($(grep -m1 'length' "$L/out/join/join-report.md" | cut -c1-80))" \
+  || fail "--join: exit $rc"
+ls "$L/out/join/seams/"sheet_*.png >/dev/null 2>&1 && pass "--join: seam sheet written" || fail "--join: no seam sheet"
+sz=$(stat -c %s "$L/out/joined-small.mp4" 2>/dev/null || echo 999999999)
+[ "$sz" -le 100000 ] && [ -s "$L/out/join/small-legibility.png" ] \
+  && pass "--small 0.1: joined-small.mp4 is $sz bytes (<= 100000), legibility sheet written" || fail "--small: size $sz"
+out="$("$R" "$L/ch1" --small 0.05 --quality preview 2>&1)"; rc=$?
+[ $rc -eq 0 ] && [ -s "$L/ch1/out/Smoke-small.mp4" ] && pass "JOB_DIR --small: Smoke-small.mp4 written" || fail "JOB_DIR --small: exit $rc"
 
 # 8. nothing left behind
 left="$(own_containers)"

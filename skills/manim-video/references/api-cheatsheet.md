@@ -115,6 +115,49 @@ Matrix([[1, 0], [0, 1]])
 
 `np` is available after `from manim import *` (numpy).
 
+**Log scales:** Manim's `Axes` cross at 0, which for log10 values is the middle of the plot (10^0).
+Plot `np.log10` values on linear `Axes`, hide or shorten Manim's axes, and draw an L-shaped frame
+at the low corner yourself (label the ticks as powers of ten with `MathTex`). Track the drawn
+frame for geometry rules, not the hidden axes: a fully transparent object is never measured.
+**Clipping curves:** do not `np.clip` a curve to the plot box (it draws a flat plateau along the
+edge that reads as part of the solution); stop the curve where it leaves the box
+(`x_range` of `axes.plot`, or split the points and drop those outside).
+
+## Data on screen: images, point clouds, data movies
+
+Computed data (simulation frames, densities, sampled positions) belongs in `assets/` or the
+shared directory as `.npz`/`.json`, produced by a separate compute step.
+
+```python
+# A 2D field (density slice, heat map) as an image: an RGB(A) uint8 array, smooth when scaled
+img = ImageMobject(rgb_uint8).set_resampling_algorithm(RESAMPLING_ALGORITHMS["bilinear"])
+img.height = 4                      # ImageMobject sizes by height/width like any mobject
+# A data movie: a ValueTracker drives the frame index; always_redraw rebuilds the image
+frames = np.load("assets/movie.npz")["rgb"]           # shape (n, h, w, 3), uint8
+k = ValueTracker(0)
+def frame_image():
+    m = ImageMobject(frames[int(k.get_value())])
+    m.set_resampling_algorithm(RESAMPLING_ALGORITHMS["bilinear"])
+    return m.set(height=4).move_to(ORIGIN)
+movie = always_redraw(frame_image)
+self.add(movie)
+self.play(k.animate.set_value(len(frames) - 1), run_time=8, rate_func=linear)
+movie.clear_updaters()
+# A point cloud (sampled positions): one PMobject, refilled by an updater
+cloud = PMobject()
+def refill(m):
+    m.reset_points()
+    m.add_points(sample_points(t.get_value()), color=BLUE)   # (n, 3) array
+cloud.add_updater(refill)
+```
+
+Scale colour maps so the interesting part is visible:
+a bright core saturates a linear map and hides the motion around it (use a power or log scale, or
+clip the top percentile). `ImageMobject` and `PMobject` are not `VMobject`s: keep them out of
+`VGroup`, and never return a `Group` from `always_redraw` (see Gotchas). For 3D shapes without `ThreeDScene` (Cairo-
+friendly), project the surface points yourself, sort the faces by depth and draw flat-shaded
+`Polygon`s; rebuilding hundreds of polygons per frame is slow, so rotate few meshes at once.
+
 ## Animations
 
 ```python
@@ -213,7 +256,16 @@ Named: `BLUE #58C4DD`, `TEAL #5CD0B3`, `GREEN #83C167`, `YELLOW #F7D96F`, `GOLD 
 - `Uncreate(m)` leaves `m` collapsed to zero size: to show it again, create a new object
   (or keep a `copy()` made before). `FadeOut` restores the object, so it can be faded back in.
 - `self.add(m)` shows instantly (a pop-in). Prefer an animation unless an instant cut is intended.
-- `Group` for mixed raster and vector content; `VGroup` only for vector mobjects.
+- `Group` for mixed raster and vector content; `VGroup` only for vector mobjects:
+  `VGroup(image, ...)` and `VGroup(pmobject, ...)` raise `TypeError: Only values of type VMobject
+  can be added` mid-render. `always_redraw(f)` where `f` returns a `Group` fails on the first update
+  (`Group.interpolate_color` is not implemented): redraw a `VGroup`, or use an updater on a
+  `PMobject`/`ImageMobject` instead. `--geometry` finds all of these in a minute.
+- `DashedLine(...).point_from_proportion(t)` raises "has no points" (the dashes are submobjects):
+  use the end points, `start + t * (end - start)`.
+- `TransformMatchingTex` matches identical parts only: build every step of a derivation from the
+  same part strings (`MathTex("E", "=", r"\zeta^2", ...)`) and colour by part, so the colour
+  coding survives each step.
 - `Arrow(buff=0.25)` by default leaves a gap at both ends; `buff=0` to touch the points.
 - `next_to` places by bounding box; rotated or curved objects can still touch. Check the stills.
 - Updaters must be lambdas or plain functions. A bound method (`m.add_updater(self.follow)`)

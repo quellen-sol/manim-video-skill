@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -290,6 +291,27 @@ class GeometryGuard:
         return (float(mob.get_left()[0]), float(mob.get_bottom()[1]),
                 float(mob.get_right()[0]), float(mob.get_top()[1]))
 
+    def _geo_culprit(self, mob, frame):
+        """The labelled part of a group that sits nearest to (or furthest past) the frame edge."""
+        def has_label(m):
+            return any(isinstance(getattr(m, a, None), str) and getattr(m, a).strip()
+                       for a in ("original_text", "tex_string", "text"))
+
+        def worst(m):
+            b = self._geo_box(m)
+            if b is None or not self._geo_visible(m):
+                return None
+            return min(b[0] - frame[0], b[1] - frame[1], frame[2] - b[2], frame[3] - b[3])
+
+        cur = mob
+        while cur.submobjects and not has_label(cur):
+            scored = [(worst(sub), sub) for sub in cur.submobjects]
+            scored = [(w, sub) for w, sub in scored if w is not None]
+            if not scored:
+                break
+            cur = min(scored, key=lambda x: x[0])[1]
+        return cur
+
     def _geo_check(self):
         from manim import ThreeDScene
         if isinstance(self, ThreeDScene):
@@ -310,8 +332,11 @@ class GeometryGuard:
             return parts, complete
 
         boxes, partial = {}, set()
+        hidden = self.__dict__.setdefault("_geo_hidden", set())
         for name, mob in self.__dict__.get("_geo_named", {}).items():
             parts, complete = parts_of(mob)
+            if not parts and any(id(m) in on_screen for m in mob.get_family()):
+                hidden.add(name)    # on screen, but fully transparent: its rules cannot be measured
             part_boxes = [b for b in (self._geo_box(m) for m in parts) if b is not None]
             if part_boxes:
                 boxes[name] = (min(b[0] for b in part_boxes), min(b[1] for b in part_boxes),
@@ -330,6 +355,11 @@ class GeometryGuard:
                 continue  # full-frame background
             ok, detail = _margin_check(_mob_label(top), b, frame, EDGE_PCT)
             if not ok:
+                culprit = self._geo_culprit(top, frame)
+                if culprit is not None and culprit is not top:
+                    cb = self._geo_box(culprit)
+                    detail = (f"{_mob_label(top)} > {_mob_label(culprit)}:" + detail.split(":", 1)[1]
+                              + f" [that part spans x {cb[0]:.2f} to {cb[2]:.2f}, y {cb[1]:.2f} to {cb[3]:.2f}]")
                 results.append({"rule": f"frame_edge({EDGE_PCT:g}%)", "ok": False, "detail": detail})
         renderer = getattr(self, "renderer", None)
         n = max(getattr(renderer, "num_plays", 1) - 1, 0)
@@ -351,7 +381,7 @@ class GeometryGuard:
         rules = [r.text for r in self.__dict__.get("_geo_rules", [])]
         dump = {"scene": type(self).__name__, "frame": list(self._geo_frame()),
                 "rules": rules, "tracked": sorted(self.__dict__.get("_geo_named", {})),
-                "snapshots": snaps}
+                "hidden": sorted(self.__dict__.get("_geo_hidden", set())), "snapshots": snaps}
         summary = summarize_dump(dump)
         dump["summary"] = summary
         path = Path(os.environ.get("GEOMETRY_JSON") or f"media/geometry-{type(self).__name__}.json")
@@ -364,7 +394,16 @@ class GeometryGuard:
         print(f"GEOMETRY SUMMARY {len(rules)} rule(s) declared, {len(summary['violations'])} violated, "
               f"checked over {len(snaps)} animation(s); dump: {path}", flush=True)
         for r in never:
-            print(f"GEOMETRY UNCHECKED {r}: its objects were never on screen together", flush=True)
+            print(f"GEOMETRY UNCHECKED {r}: {unchecked_reason(r, dump['hidden'])}", flush=True)
+
+
+def unchecked_reason(rule: str, hidden) -> str:
+    """Why a declared rule was never measured, for the report."""
+    why = [h for h in hidden or [] if re.search(rf"\b{re.escape(h)}\b", rule)]
+    if why:
+        return (f"on screen but fully transparent: {', '.join(why)} (a transparent object is never measured; "
+                "track the object that is drawn)")
+    return "its objects were never on screen together"
 
 
 def _mob_label(mob) -> str:
@@ -409,7 +448,7 @@ def main(argv: list[str]) -> int:
                   f"(t={v['first_t']}-{v['last_t']}s, {v['count']}x): {v['detail']}")
         for r in dump.get("rules", []):
             if r not in s["checked_rules"]:
-                print(f"  UNCHECKED {r} (its objects were never on screen together)")
+                print(f"  UNCHECKED {r} ({unchecked_reason(r, dump.get('hidden'))})")
     return 1 if s["violations"] else 0
 
 

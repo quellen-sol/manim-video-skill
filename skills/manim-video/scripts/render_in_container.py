@@ -12,16 +12,29 @@ Usage:
                                              more stills from the last render (no re-render),
                                              written to JOB_DIR/out/frames/
   render-in-container JOB_DIR --geometry     re-measure the GeometryGuard rules in seconds, without
-                                             rendering frames -> out/geometry-check.txt/.json
+                                             rendering frames -> out/geometry-check.txt/.json. It runs
+                                             every line of the scene (a dry run): use it before each
+                                             long render to catch scene exceptions in about a minute
+  render-in-container JOB_DIR --lint         narration ids used by the scene vs the script, words and
+                                             spoken length (no Docker; also run before every render)
   render-in-container JOB_DIR --still K      PNG at final resolution of the frame after animation K
                                              (0-based, as in stills/index.txt) -> out/stills-full/
+  render-in-container --join PROJECT_DIR [JOB_DIR ...] [--small MB] [--quality preview|final]
+                                             join the chapters (each JOB_DIR's newest out/*-final.mp4;
+                                             default: every job directory under PROJECT_DIR, in path
+                                             order) into PROJECT_DIR/out/joined.mp4, with checks, seam
+                                             stills and join-report.md; --small MB also makes
+                                             joined-small.mp4 (references/long-videos.md)
+  render-in-container JOB_DIR --small MB     a copy of the job's final under MB megabytes (AV1, speech
+                                             audio) with a legibility sheet -> out/<Scene>-small.mp4
   render-in-container --pull                 fetch the published image built from these exact sources
                                              (MANIM_PULL_FROM:<source hash>) and tag it manim-video:local
   render-in-container --build                build or rebuild the image locally (manim-video:local)
   render-in-container --status               is the image present and built from these sources?
   render-in-container --source-sha           print the source hash (the published image's tag)
   render-in-container --doctor [--gpu]       versions, fonts, LaTeX, EGL and VA-API in the image
-  render-in-container --check [--tts]        is Docker usable and the image current? (any OS)
+  render-in-container --check [--tts] [JOB_DIR]  is Docker usable and the image current? (any OS);
+                                             with JOB_DIR, --tts probes the TTS server that job names
 
 JOB_DIR holds scene.py, job.json and optional assets/ (references/container.md). The container
 sees JOB_DIR read-only at /job and writes only JOB_DIR/out/:
@@ -454,7 +467,8 @@ class Runner:
 
 def parse_args(argv: list[str]) -> dict:
     o = {"job": None, "quality": None, "gpu": None, "nvidia": False, "no_build": False, "action": "render",
-         "frame_args": [], "still": None, "anims": None, "workers": None, "tts": False}
+         "frame_args": [], "still": None, "anims": None, "workers": None, "tts": False, "small": None,
+         "joins": []}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -489,10 +503,14 @@ def parse_args(argv: list[str]) -> dict:
             o["nvidia"] = True
         elif a == "--no-build":
             o["no_build"] = True
-        elif a in ("--build", "--pull", "--status", "--geometry", "--doctor", "--check", "--source-sha"):
+        elif a in ("--build", "--pull", "--status", "--geometry", "--doctor", "--check", "--source-sha", "--lint"):
             o["action"] = a[2:]
         elif a == "--tts":
             o["tts"] = True
+        elif a == "--join":
+            o["action"] = "join"
+        elif a == "--small":
+            o["small"] = value(); i += 1
         elif a == "--still":
             o["action"] = "still"; o["still"] = value(); i += 1
         elif a in ("-h", "--help"):
@@ -500,17 +518,108 @@ def parse_args(argv: list[str]) -> dict:
         elif a.startswith("-"):
             raise Exit(2, f"unknown option {a} (see --help)")
         else:
-            if o["job"] is not None:
+            if o["job"] is not None and o["action"] == "join":
+                o["joins"].append(a)
+            elif o["job"] is not None:
                 raise Exit(2, "only one JOB_DIR, please (see --help)")
-            o["job"] = a
+            else:
+                o["job"] = a
         i += 1
     if o["quality"] not in (None, "preview", "final"):
         raise Exit(2, "--quality must be preview or final")
     if o["workers"] is not None and not re.fullmatch(r"\d{1,2}", o["workers"]):
         raise Exit(2, "--workers must be a whole number (1 = serial)")
+    if o["small"] is not None:
+        try:
+            if float(o["small"]) <= 0:
+                raise ValueError
+        except ValueError:
+            raise Exit(2, "--small needs a size in megabytes, e.g. --small 10")
+        if o["action"] == "render":
+            o["action"] = "small"
+        elif o["action"] != "join":
+            raise Exit(2, "--small goes with a JOB_DIR (its final) or with --join")
     if o["action"] == "still" and not (o["still"] or "").isdigit():
         raise Exit(2, "--still needs an animation number (0-based)")
     return o
+
+
+WORDS_PER_SECOND = 2.5   # narration pace the skill plans with (references/narration.md)
+
+
+def lint_narration(job: Path) -> tuple[list, list]:
+    """Static check of a narrated job before any render: (errors, notes). Host-only, standard library.
+
+    Errors: beat ids used in the scene but missing from the script, duplicate ids, an unreadable script.
+    Notes: ids in the script that the scene never names (unused, or built at run time), the word count
+    and the length it implies at WORDS_PER_SECOND. Ids are found in calls to line("id") and in calls to
+    any function or method of the scene that passes its first parameter on to line() (say("id")).
+    """
+    import ast
+    errors, notes = [], []
+    try:
+        raw = json.loads((job / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return [f"job.json unreadable: {e}"], notes
+    n = raw.get("narration")
+    if isinstance(n, bool):
+        n = {"enabled": n}
+    if not isinstance(n, dict) or not n.get("enabled"):
+        return errors, notes
+    script = n.get("script")
+    if script is None:
+        return errors, ["narration has no script in job.json: the scene's voiceover texts are not checked"]
+    try:
+        data = json.loads((job / script).read_text(encoding="utf-8")) if isinstance(script, str) else script
+        beats = data.get("beats", []) if isinstance(data, dict) else data
+        ids = [b["id"] for b in beats]
+        texts = [str(b.get("text", "")) for b in beats]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return [f"narration script unreadable ({e}); expected {{\"beats\": [{{\"id\": ..., \"text\": ...}}]}}"], notes
+    dup = sorted({i for i in ids if ids.count(i) > 1})
+    if dup:
+        errors.append(f"duplicate beat id(s) in the narration script: {', '.join(dup)}")
+    words = sum(len(t.split()) for t in texts)
+    notes.append(f"narration: {len(ids)} beats, {words} words, about {words / WORDS_PER_SECOND / 60:.1f} min "
+                 f"of speech at {WORDS_PER_SECOND:g} words/s")
+    import warnings
+    try:
+        with warnings.catch_warnings():     # the scene's own SyntaxWarnings are not ours to print
+            warnings.simplefilter("ignore")
+            tree = ast.parse((job / raw.get("file", "scene.py")).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError) as e:
+        errors.append(f"scene file not parseable: {e}")
+        return errors, notes
+
+    def fname(call):
+        f = call.func
+        return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+
+    wrappers = {"line"}
+    for fn in [x for x in ast.walk(tree) if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        params = [a.arg for a in fn.args.args if a.arg not in ("self", "cls")]
+        for c in [x for x in ast.walk(fn) if isinstance(x, ast.Call)]:
+            if fname(c) == "line" and c.args and isinstance(c.args[0], ast.Name) and c.args[0].id in params[:1]:
+                wrappers.add(fn.name)
+    used, dynamic = set(), False
+    for c in [x for x in ast.walk(tree) if isinstance(x, ast.Call)]:
+        if fname(c) in wrappers and c.args:
+            a = c.args[0]
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                used.add(a.value)
+            elif fname(c) == "line" and not (isinstance(a, ast.Name) and any(
+                    isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name in wrappers
+                    and a.id in [x.arg for x in fn.args.args] for fn in ast.walk(tree))):
+                dynamic = True      # an id built at run time (f-string, loop variable)
+    missing = sorted(used - set(ids))
+    if missing:
+        errors.append(f"beat id(s) used in the scene but missing from the narration script: {', '.join(missing)}")
+    strings = {x.value for x in ast.walk(tree) if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+    unused = [i for i in ids if i not in used and i not in strings]
+    if unused:
+        notes.append(f"beat id(s) never named in the scene{' (or built at run time)' if dynamic else ''}: "
+                     + ", ".join(unused[:20]) + (" ..." if len(unused) > 20 else ""))
+    return errors, notes
 
 
 def kokoro_check(base_url: str, key: str | None) -> str:
@@ -526,7 +635,19 @@ def kokoro_check(base_url: str, key: str | None) -> str:
         return f"NOT reachable ({getattr(e, 'reason', e)})"
 
 
-def cmd_check(r: Runner, tts: bool) -> int:
+def job_kokoro_url(job: str | None) -> str | None:
+    """The TTS base URL a job's job.json names, as seen from this host (None if it names none)."""
+    if not job:
+        return None
+    try:
+        n = json.loads((Path(job) / "job.json").read_text(encoding="utf-8")).get("narration") or {}
+        url = ((n.get("kokoro") or {}) if isinstance(n, dict) else {}).get("base_url")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return str(url).replace("//host.docker.internal", "//127.0.0.1") if url else None
+
+
+def cmd_check(r: Runner, tts: bool, job: str | None = None) -> int:
     """Read-only readiness check for any OS (check_env.sh is the fuller Linux/macOS version)."""
     bad = 0
     print(f"host      {platform.system()} {platform.release()} {platform.machine()}, Python {platform.python_version()}")
@@ -547,7 +668,7 @@ def cmd_check(r: Runner, tts: bool) -> int:
         print(f"FAIL {e}")
         bad += 1
     if tts:
-        base = os.environ.get("KOKORO_BASE_URL") or "http://127.0.0.1:8880/v1"
+        base = job_kokoro_url(job) or os.environ.get("KOKORO_BASE_URL") or "http://127.0.0.1:8880/v1"
         r.kokoro_key(True)
         res = kokoro_check(base, r.env.get("KOKORO_API_KEY"))
         print(f"{'ok  ' if res.startswith('ok') else 'WARN'} Kokoro at {base}: {res}; "
@@ -566,6 +687,78 @@ def cmd_check(r: Runner, tts: bool) -> int:
     return 0 if not bad else 1
 
 
+def newest_video(job: Path, quality: str) -> Path | None:
+    vids = sorted((job / "out").glob(f"*-{quality}.mp4"), key=lambda p: p.stat().st_mtime)
+    return vids[-1] if vids else None
+
+
+def cmd_join_small(r: Runner, o: dict) -> int:
+    """--join PROJECT_DIR [JOB ...] [--small MB] and JOB_DIR --small MB: scripts/join_videos.py in the image."""
+    if not o["job"] or not Path(o["job"]).is_dir():
+        fail(2, f"--{o['action']} needs a {'PROJECT_DIR' if o['action'] == 'join' else 'JOB_DIR'} (see --help)")
+    root = Path(o["job"]).resolve()
+    quality = o["quality"] or "final"
+    out = root / "out"
+    out.mkdir(exist_ok=True)
+    if not os.access(out, os.W_OK):
+        fail(2, f"{out} is not writable by this user")
+
+    def inside(p: Path) -> str:
+        try:
+            return "/job/" + p.resolve().relative_to(root).as_posix()
+        except ValueError:
+            fail(2, f"{p} is not inside {root}: put the chapter jobs under the project directory")
+    if o["action"] == "join":
+        if o["joins"]:
+            jobs = [Path(j).resolve() for j in o["joins"]]
+        else:
+            jobs = sorted({p.parent for p in root.glob("**/job.json")
+                           if "out" not in p.relative_to(root).parts[:-1] and p.parent != root},
+                          key=lambda p: p.relative_to(root).as_posix())
+        if len(jobs) < 2:
+            fail(2, f"--join found {len(jobs)} job director{'y' if len(jobs) == 1 else 'ies'} under {root}; "
+                    "it needs at least two (name them after PROJECT_DIR to choose and order them)")
+        vids, missing = [], []
+        for j in jobs:
+            v = newest_video(j, quality)
+            (vids.append(v) if v else missing.append(str(j)))
+        if missing:
+            fail(2, f"no out/*-{quality}.mp4 in: {', '.join(missing)} (render them with --quality {quality} first)")
+        dst = out / "joined.mp4"
+        for j, v in zip(jobs, vids):
+            note(f"chapter {j.relative_to(root) if j.is_relative_to(root) else j}: {v.name}")
+        args = ["join", "/job/out/joined.mp4", *[inside(v) for v in vids], "--report-dir", "/job/out/join"]
+        if o["small"]:
+            args += ["--small", o["small"]]
+    else:
+        src = newest_video(root, quality)
+        if src is None:
+            fail(2, f"no out/*-{quality}.mp4 in {root}: render the final first")
+        dst = src.with_name(src.stem.rsplit("-", 1)[0] + "-small.mp4")
+        args = ["small", inside(src), inside(dst), "--target-mb", o["small"], "--report-dir", "/job/out/small"]
+    try:
+        r.env["JOB_DIR"] = to_docker_path(str(root))
+    except PathError as e:
+        fail(2, str(e))
+    r.ensure_image()
+    r.env["MANIM_NETWORK"] = "none"
+    r.new_project(str(root) + "-" + o["action"])
+    note(f"{o['action']}: /job below is {root}")
+    try:
+        rc = r.run_service(args)
+    finally:
+        r.cleanup()
+    rep = out / ("join" if o["action"] == "join" else "small")
+    for tag, paths in (("VIDEO", [p for p in (out / "joined.mp4", out / "joined-small.mp4") if p.is_file()]
+                        if o["action"] == "join" else [dst] if dst.is_file() else []),
+                       ("REPORT", [p for p in (rep / "join-report.md", rep / "small-report.json") if p.is_file()]),
+                       ("SEAMS", sorted((rep / "seams").glob("sheet_*.png"))),
+                       ("LEGIBILITY", [p for p in (rep / "small-legibility.png",) if p.is_file()])):
+        for p in paths:
+            print(f"{tag}: {p}")
+    return rc
+
+
 def main(argv: list[str]) -> int:
     o = parse_args(argv)
     if o["action"] == "help":
@@ -574,10 +767,19 @@ def main(argv: list[str]) -> int:
     if o["action"] == "source-sha":     # no Docker needed (the image workflow uses this)
         print(source_sha())
         return 0
+    if o["action"] == "lint":           # no Docker needed: static checks of a narrated job
+        if not o["job"] or not (Path(o["job"]) / "job.json").is_file():
+            fail(2, "--lint needs a JOB_DIR with a job.json")
+        errors, notes = lint_narration(Path(o["job"]).resolve())
+        for n in notes:
+            note(n)
+        for e in errors:
+            print(f"render-in-container: LINT ERROR {e}", file=sys.stderr)
+        return 2 if errors else 0
     r = Runner()
     r.no_build = o["no_build"]
     if o["action"] == "check":
-        return cmd_check(r, o["tts"])
+        return cmd_check(r, o["tts"], o["job"])
     r.preflight()
     if o["action"] == "build":
         r.build_image()
@@ -611,6 +813,9 @@ def main(argv: list[str]) -> int:
             r.cleanup()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    if o["action"] in ("join", "small"):
+        return cmd_join_small(r, o)
+
     # ---- job ------------------------------------------------------------------------------
     if not o["job"]:
         print(__doc__)
@@ -629,6 +834,14 @@ def main(argv: list[str]) -> int:
     out.mkdir(exist_ok=True)
     if not os.access(out, os.W_OK):
         fail(2, f"{out} is not writable by this user")
+
+    if o["action"] in ("render", "geometry"):
+        # Fail fast on narration ids before a long render (lint_narration; --lint runs it alone).
+        errors, notes = lint_narration(job)
+        for n in notes:
+            note(n)
+        if errors:
+            fail(2, "; ".join(errors) + " (fix the scene or the narration script; --lint re-checks in a second)")
 
     r.ensure_image()
 
@@ -667,6 +880,17 @@ def main(argv: list[str]) -> int:
     if o["nvidia"]:
         r.enable_nvidia()
     r.env["MANIM_NETWORK"] = network
+    shared_desc = ""
+    if s.get("SHARED"):
+        shared = (job / s["SHARED"]).resolve()
+        if not shared.is_dir():
+            fail(2, f'job.json "shared" names {shared}, which is not a directory')
+        try:
+            r.env["SHARED_DIR"] = to_docker_path(str(shared))
+        except PathError as e:
+            fail(2, f"shared directory: {e}")
+        r.compose_files += ["-f", str(DOCKER_DIR / "compose.shared.yml")]
+        shared_desc = f", shared {shared} (read-only)"
     r.kokoro_key(narrated and not piper)
     voices_desc = ""
     if piper:
@@ -689,7 +913,7 @@ def main(argv: list[str]) -> int:
     if r.gpu_on:
         gpu_desc = "on" + (f" (video {r.env.get('VIDEO_GID')}, render {r.env.get('RENDER_GID')})"
                            if "RENDER_GID" in r.env else " (nvidia)")
-    note(f"job {job}: scene {s.get('SCENE', '')}, GPU {gpu_desc}, network {network}{voices_desc}")
+    note(f"job {job}: scene {s.get('SCENE', '')}, GPU {gpu_desc}, network {network}{voices_desc}{shared_desc}")
     if action == "frames":
         args = ["frames", *o["frame_args"]]
     elif action == "still":

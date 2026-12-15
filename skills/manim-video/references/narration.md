@@ -15,6 +15,33 @@ The voice is Kokoro unless the user opts into Piper, which is much faster but so
 - Spell symbols the way they should be spoken: "theta", "sine of theta", "x squared",
   "d L by d w", "git rebase". TTS reads `sin θ` or `dL/dw` badly.
 - Avoid filler ("now", "so") at the start of every sentence; vary rhythm.
+- Say every number as it is shown, with the same rounding ("1.4%" on screen, "one point four
+  percent" in the voice; not "one and a half percent"). Viewers notice the mismatch.
+
+## Pronunciation
+
+The agent cannot listen to the audio, but Kokoro shows what it will say: its server has a
+phoneme endpoint (Kokoro-FastAPI; American English is language `a`, British `b`):
+
+```bash
+curl -s -X POST "${KOKORO_BASE_URL%/v1}/dev/phonemize" -H 'Content-Type: application/json' \
+     -d '{"text": "The 1s orbital is at minus 13.6 eV.", "language": "a"}'
+# {"phonemes":"ðə wˈʌnz ˈɔɹbəTᵊl ... mˈInəs θˌɜɹtˈin pYnt sˈɪks ˌivˈi", ...}   "ones", "e v"
+```
+
+Check new technical words before rendering (not while two renders use the same server: the call
+can time out then). Respellings that worked:
+
+| Written | Read as | Write instead |
+|---|---|---|
+| 1s, 2p (orbitals) | "ones", "two p" run together | "one s", "two p" |
+| eV, keV | the letters "e v" | "electron volts" |
+| Legendre, Laguerre | anglicised | "le-zhondr", "la-gair" |
+| Jastrow | English J | "Yastrow" |
+| −2.9037 (many digits) | uneven digit reading | "minus two point nine zero three seven" |
+| ψ, θ, ħ, ∇² | skipped or mangled | "psi", "theta", "h-bar", "the Laplacian" |
+
+Keep the respelling in the narration script only; the screen shows the normal notation.
 
 ## Engines: Kokoro (default) or Piper (opt-in)
 
@@ -99,7 +126,14 @@ class Explainer(VoiceoverScene):
   `tracker.get_remaining_duration()`), but the fractions are guesses about where words fall;
   separate blocks put each visual exactly on its words.
 - When the block's animations end before the speech, manim-voiceover waits for the speech to
-  finish at the end of the block, so a sentence is never cut off.
+  finish at the end of the block, so a sentence is never cut off. Use that for transforms:
+  `self.play(TransformMatchingTex(a, b), run_time=min(1.5, tracker.duration))` and let the block
+  wait. Only motions that read well slowly (drawing a curve, a sweep, a moving point) should take
+  `tracker.duration`; a morph stretched over a long sentence leaves a garbled intermediate shape
+  on screen for seconds (seen in a final: four result-to-scoreboard morphs, each stretched across its whole
+  sentence). The same goes for `run_time=tracker.get_remaining_duration()` on a `Transform`: play
+  it in 1 to 1.5 s, then `self.wait(tracker.get_remaining_duration())`. The layout guard reports a
+  text morph longer than 2.5 s as `MORPH`.
 - Add `self.wait(0.3)` to `self.wait(1)` between blocks when a pause helps.
 - Options: `speech_service(voice=..., speed=1.0)` passes through to the engine's service, e.g.
   `KokoroService(voice="am_michael")` or `PiperService(voice="en_US-lessac-medium")`. List Kokoro
@@ -175,6 +209,16 @@ is not set, it reads only the `KOKORO_API_KEY=` line from `KOKORO_ENV_FILE` (def
 `~/.config/agent-stack/gateway.env`, if readable). In job.json, `narration.engine`,
 `narration.voice` and `narration.kokoro.base_url`/`model` override the variables above. Piper jobs
 never receive the Kokoro key.
+
+**A TTS server on another machine** (for example rendering on a fast workstation while Kokoro runs
+on a home server): set `narration.kokoro.base_url` in each job.json to that server's address
+(`http://<server>:8880/v1`); only `127.0.0.1` and `localhost` are rewritten to the render host.
+The default bridge network reaches other machines through the host's routes (including a VPN or
+tailnet); if it does not, set `MANIM_TTS_NETWORK=host`. Check it with
+`check_env.sh --job JOB_DIR` (or `render-in-container.sh --check --tts JOB_DIR`), which probes the
+URL the job names rather than the local default. A CPU Kokoro synthesizes slower than real time:
+for a long video keep at most two narrated renders at a time against one server, and keep each
+job's `out/media/voiceovers` cache so re-renders only synthesize changed sentences.
 
 ## Checks specific to narration
 

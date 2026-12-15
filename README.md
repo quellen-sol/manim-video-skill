@@ -29,13 +29,15 @@ manim-video-skill/
 │   ├── docker/                     Dockerfile (linux/amd64 and linux/arm64), requirements.in/.lock
 │   │                               (hash-pinned), manim_job.py (the in-container job runner),
 │   │                               compose.yml, compose.gpu.yml, compose.nvidia.yml (untested),
-│   │                               compose.piper.yml (Piper voices, read-only)
+│   │                               compose.piper.yml (Piper voices, read-only),
+│   │                               compose.shared.yml (job.json "shared", read-only)
 │   ├── .dockerignore               the build context is the skill directory
 │   ├── references/                 container.md (job contract, GPU, benchmarks), gpu-and-speed.md
 │   │                               (where render time goes, parallel sections, GPU and hardware
 │   │                               encoding per platform), API cheatsheet, scene patterns, style
 │   │                               guide, QA checklist, intuition rubric, narration,
-│   │                               troubleshooting, environment (host route)
+│   │                               troubleshooting, environment (host route), long-videos.md
+│   │                               (chapters, joining, a small copy)
 │   ├── scripts/                    render_in_container.py (the renderer, cross-platform) with
 │   │                               render-in-container.sh / .ps1 shims, parallel_render.py,
 │   │                               check_env.sh, setup_env.sh, render.sh (host route), frames.py,
@@ -306,8 +308,12 @@ cp $S/templates/scene_silent.py jobs/demo/scene.py    # the skeleton; your scene
 "$R" jobs/demo --quality final        # 1920x1080 @ 60 fps
 "$R" jobs/demo --still 3              # full-resolution frame after animation 3
 "$R" jobs/demo --frames --count 16    # more stills, no re-render
-"$R" jobs/demo --geometry             # re-measure the GeometryGuard rules (dry run, seconds)
+"$R" jobs/demo --geometry             # dry run: run the whole scene, re-measure geometry (no frames)
+"$R" jobs/demo --lint                 # narration ids against the script, words, spoken length
 "$R" jobs/demo --quality final --workers 2   # opt-in: render sections in parallel
+"$R" jobs/demo --small 10             # a copy of the final under 10 MB (AV1), legibility sheet
+"$R" --join my-video --small 10       # long videos: join the chapter jobs under my-video
+                                      # (references/long-videos.md)
 ```
 
 On Windows (PowerShell) the same commands work with

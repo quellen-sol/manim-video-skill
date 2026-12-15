@@ -14,6 +14,19 @@
 | <e.g. sine> | BLUE | vertical segment, sin label, sin in equations |
 | <...> | | |
 
+## Chapters (long videos only: over about 5 minutes; references/long-videos.md)
+
+One job per chapter. The bridges are what hold a long video together: each chapter opens on the
+question the last one left, and closes by raising the next. Length: words / 2.5 seconds.
+
+| # | Job dir | Question it answers | Bridge in (from the last chapter) | Bridge out (to the next) | Words | Est. min |
+|---|---|---|---|---|---|---|
+| 1 | chapters/01-<slug> | <...> | <the hook> | <the question it hands on> | | |
+| 2 | chapters/02-<slug> | | | | | |
+| | | | | | **total** | |
+
+Then one Beats table per chapter below.
+
 ## Beats
 
 One idea per beat. Each beat answers a question raised by the one before.

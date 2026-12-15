@@ -1,0 +1,10 @@
+# Added by the wrapper only when job.json names a "shared" directory: code and data that several
+# jobs use (for example the style module and data files of a multi-chapter video). Mounted
+# read-only at /shared; manim-job puts it on PYTHONPATH and sets MANIM_SHARED_DIR=/shared.
+services:
+  manim:
+    volumes:
+      - type: bind
+        source: ${SHARED_DIR:?set SHARED_DIR to the absolute path of the shared directory}
+        target: /shared
+        read_only: true

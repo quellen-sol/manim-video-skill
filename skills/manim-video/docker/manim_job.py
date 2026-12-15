@@ -5,6 +5,8 @@ The job directory is mounted at /job (read-only) with /job/out writable:
     /job/scene.py      the Manim Community scene file (name set by job.json "file")
     /job/job.json      what to render (see references/container.md)
     /job/assets/       optional images, SVGs, data
+    /shared/           optional: job.json "shared" (code and data shared by several jobs, such as
+                       the chapters of one long video), read-only and on PYTHONPATH
     /job/out/          everything this command writes
 
 Commands:
@@ -21,6 +23,10 @@ Commands:
     manim-job still K                            PNG at final resolution of the frame after
                                                  animation K (0-based) -> out/stills-full/
     manim-job doctor                             versions, fonts, LaTeX, EGL and VA-API status
+    manim-job join OUT IN1 IN2 ... [--small MB]  join chapter videos with checks and seam stills;
+                                                 optionally a small copy (scripts/join_videos.py)
+    manim-job small IN OUT --target-mb MB        a small copy under MB megabytes, with a
+                                                 legibility sheet (scripts/join_videos.py)
     manim-job exec CMD [ARG...]                  run a command in the image (diagnostics, benchmarks)
 
 Exit status: 0 rendered and checks passed (WARNs allowed), 1 rendered but a check FAILed,
@@ -62,7 +68,8 @@ DEFAULT_KOKORO = {"base_url": "http://host.docker.internal:8880/v1", "model": "k
 DEFAULT_VOICE = "af_heart"
 TOP_KEYS = {"scene", "file", "quality", "fps", "resolution", "renderer", "gpu", "encode",
             "narration", "requirements", "stills", "checks", "timeout", "animations", "cache",
-            "workers", "encoders"}
+            "workers", "encoders", "shared"}
+SHARED = Path("/shared")   # job.json "shared": a directory mounted read-only here and put on PYTHONPATH
 # ManimGL (3b1b/manim) idioms that fail or misbehave under Manim Community.
 MANIMGL = re.compile(r"\b(manimlib|manimgl|ShowCreation|ShowCreationThenDestruction|TexMobject|TextMobject|"
                      r"GraphScene|InteractiveScene|TexText)\b|^\s*CONFIG\s*=|self\.embed\(|\.fix_in_frame\(")
@@ -194,6 +201,11 @@ def load_job(raw: dict, quality_override: str | None = None, animations_override
     if narr["base_url"]:
         narr["base_url"] = loopback_to_host(narr["base_url"])
     job["narration"] = narr
+
+    sh = raw.get("shared")
+    if sh is not None and (not isinstance(sh, str) or not sh.strip() or "\n" in sh):
+        raise JobError('"shared" must be a directory path relative to the job, e.g. "../shared"')
+    job["shared"] = sh.strip() if isinstance(sh, str) else None
 
     reqs = raw.get("requirements", [])
     if not isinstance(reqs, list) or not all(isinstance(x, str) and x.strip() for x in reqs):
@@ -479,16 +491,24 @@ def geometry_check(log_text: str) -> dict:
     s = dump.get("summary") or {}
     viol, rules = s.get("violations", []), dump.get("rules", [])
     unchecked = [r for r in rules if r not in s.get("checked_rules", [])]
+    try:
+        from geometry_qa import unchecked_reason   # on PYTHONPATH in the image
+    except ImportError:
+        def unchecked_reason(rule, hidden):
+            return "its objects were never on screen together"
+    reasons = {r: unchecked_reason(r, dump.get("hidden")) for r in unchecked}
     if viol:
-        return {"status": "FAIL", "level": "FAIL", "violations": viol, "unchecked": unchecked,
+        return {"status": "FAIL", "level": "FAIL", "violations": viol, "unchecked": unchecked, "reasons": reasons,
                 "message": f"{len(viol)} geometry violation(s) over {s.get('animations', 0)} animations "
                            f"({len(rules)} rule(s) declared, plus the frame-edge rule)"}
     if not rules:
         return {"status": "no rules", "level": "WARN", "violations": [], "unchecked": [],
                 "message": "GeometryGuard ran but no rules were declared; only the frame-edge rule was checked"}
     if unchecked:
-        return {"status": "PASS", "level": "WARN", "violations": [], "unchecked": unchecked,
-                "message": f"{len(unchecked)} declared rule(s) never checked (objects never on screen together)"}
+        return {"status": "PASS", "level": "WARN", "violations": [], "unchecked": unchecked, "reasons": reasons,
+                "message": f"{len(unchecked)} declared rule(s) never checked "
+                           + ("(see the reasons below)" if any("transparent" in v for v in reasons.values())
+                              else "(objects never on screen together)")}
     return {"status": "PASS", "level": "PASS", "violations": [], "unchecked": [],
             "message": f"all {len(rules)} rule(s) and the frame-edge rule hold over {s.get('animations', 0)} animations"}
 
@@ -546,6 +566,8 @@ def cmd_inspect() -> int:
     print(f"NARRATION={int(job['narration']['enabled'])}")
     print(f"TTS={job['narration']['engine']}")
     print(f"NETWORK={job['network']}")
+    if job["shared"]:
+        print(f"SHARED={job['shared']}")
     return 0
 
 
@@ -1030,7 +1052,8 @@ def cmd_render(quality: str | None, animations: str | None = None, workers: str 
     lines += ["", "## Geometry (GeometryGuard, measured)", "", f"- {geo['message']}"]
     lines += [f"- FAIL {v['rule']} at anims {v['first_anim']}-{v['last_anim']} (t={v['first_t']}-{v['last_t']} s, "
               f"{v['count']}x): {v['detail']}" for v in geo.get("violations", [])]
-    lines += [f"- UNCHECKED {r}: its objects were never on screen together" for r in geo.get("unchecked", [])]
+    lines += [f"- UNCHECKED {r}: {geo.get('reasons', {}).get(r, 'its objects were never on screen together')}"
+              for r in geo.get("unchecked", [])]
     if geo["status"] != "not used":
         lines.append("- measurements per animation: `out/geometry.json`")
     lines += ["", "## Layout (LayoutGuard) and narration timing (Timeline)", ""]
@@ -1051,8 +1074,17 @@ def cmd_render(quality: str | None, animations: str | None = None, workers: str 
     return rc
 
 
+def use_shared() -> None:
+    """Put the job's shared directory (job.json "shared", mounted at /shared) on every import path."""
+    if SHARED.is_dir():
+        sys.path.insert(0, str(SHARED))
+        os.environ["PYTHONPATH"] = f"{SHARED}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")
+        os.environ["MANIM_SHARED_DIR"] = str(SHARED)
+
+
 def main(argv: list[str]) -> int:
     refuse_root()
+    use_shared()
     cmd = argv[0] if argv else "render"
     if cmd == "render":
         opts, rest = {}, argv[1:]
@@ -1074,6 +1106,8 @@ def main(argv: list[str]) -> int:
         return cmd_geometry()
     if cmd == "doctor":
         return cmd_doctor()
+    if cmd in ("join", "small"):
+        os.execv(PY, [PY, str(HELPERS / "join_videos.py"), cmd, *argv[1:]])
     if cmd == "exec":
         if len(argv) < 2:
             say("usage: manim-job exec CMD [ARG...]")
@@ -1082,7 +1116,7 @@ def main(argv: list[str]) -> int:
     if cmd in ("-h", "--help", "help"):
         print(__doc__)
         return 0
-    say(f"unknown command {cmd!r}; try: render, inspect, doctor, exec, help")
+    say(f"unknown command {cmd!r}; try: render, inspect, frames, geometry, still, join, small, doctor, exec, help")
     return 2
 
 

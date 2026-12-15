@@ -88,6 +88,84 @@ class Args(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 2)
 
 
+class NewActions(unittest.TestCase):
+    def test_join_and_small(self):
+        o = ric.parse_args(["--join", "proj", "proj/ch1", "proj/ch2", "--small", "10"])
+        self.assertEqual((o["action"], o["job"], o["joins"], o["small"]), ("join", "proj", ["proj/ch1", "proj/ch2"], "10"))
+        o = ric.parse_args(["jobs/x", "--small", "9.5"])
+        self.assertEqual((o["action"], o["small"]), ("small", "9.5"))
+        self.assertEqual(ric.parse_args(["jobs/x", "--lint"])["action"], "lint")
+        for bad in (["j", "--small", "zero"], ["j", "--small", "-1"], ["j", "--geometry", "--small", "5"]):
+            with self.subTest(args=bad):
+                with self.assertRaises(ric.Exit):
+                    ric.parse_args(bad)
+
+    def test_compose_shared_read_only(self):
+        text = (SKILL / "docker" / "compose.shared.yml").read_text()
+        self.assertIn("read_only: true", text)
+        self.assertIn("target: /shared", text)
+
+
+class NarrationLint(unittest.TestCase):
+    SCENE = """
+from narration_script import line
+class Explainer(Scene):
+    def say(self, beat, **kw):
+        return self.voiceover(text=line(beat))
+    def construct(self):
+        with self.voiceover(text=line("intro")) as t: pass
+        with self.say("middle") as t: pass
+        with self.say("typo") as t: pass
+"""
+
+    def job(self, beats, scene=SCENE, extra=None):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        (d / "scene.py").write_text(scene)
+        n = {"enabled": True, "script": {"beats": [{"id": b, "text": "one two three four five"} for b in beats]}}
+        (d / "job.json").write_text(__import__("json").dumps({"scene": "Explainer", "narration": n, **(extra or {})}))
+        return d
+
+    def test_missing_and_unused(self):
+        errors, notes = ric.lint_narration(self.job(["intro", "middle", "spare"]))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("typo", errors[0])
+        self.assertTrue(any("spare" in n for n in notes))
+        self.assertTrue(any("15 words" in n for n in notes))
+
+    def test_clean_and_silent(self):
+        self.assertEqual(ric.lint_narration(self.job(["intro", "middle", "typo"]))[0], [])
+        d = self.job([])
+        (d / "job.json").write_text('{"scene": "Explainer"}')
+        self.assertEqual(ric.lint_narration(d), ([], []))
+
+    def test_duplicates(self):
+        errors, _ = ric.lint_narration(self.job(["intro", "intro", "middle", "typo"]))
+        self.assertTrue(any("duplicate" in e for e in errors))
+
+
+class TextLint(unittest.TestCase):
+    """manim_qa.text_problems is pure; load it without importing manim."""
+    @classmethod
+    def setUpClass(cls):
+        import re
+        src = (SKILL / "scripts" / "manim_qa.py").read_text()
+        code = src[src.index("ASCII_MINUS ="):src.index("\n\ndef _strings")]
+        ns = {"re": re}
+        exec(code, ns)
+        cls.tp = staticmethod(ns["text_problems"])
+
+    def test_flags(self):
+        for s in ("E = -0.32", "-13.61 eV", "(-1)", "with ψ_T", "x_1", "e^x", "1.3e-4", "1.6e+00", "2E5"):
+            with self.subTest(s=s):
+                self.assertTrue(self.tp(s))
+
+    def test_clean(self):
+        for s in ("−13.6 eV", "well-known", "re-run", "2-3 nm", "r²R²", "1s, 2s", "ψₜ", "13.6eV", "e-mail", "0.00013"):
+            with self.subTest(s=s):
+                self.assertEqual(self.tp(s), [])
+
+
 class SourceHash(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "needs a POSIX shell with sha256sum")
     def test_matches_shell_pipeline(self):

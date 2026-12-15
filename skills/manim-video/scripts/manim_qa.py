@@ -21,6 +21,15 @@ At scene start it prints ``LAYOUT-GUARD active`` (render.sh reports whether it r
 * ``OFFSCREEN`` a visible object lies entirely outside the frame (it will never be seen)
 * ``OVERLAP``   two text objects overlap, or text overlaps a brace
 * ``CROSSED``   a straight line or arrow runs through a text object
+* ``TEXT``      a ``Text`` string that will not look as meant: an ASCII hyphen used as a minus
+                sign ("-13.6 eV" shows a short hyphen; use "−", U+2212), or a literal ``_`` or
+                ``^`` next to a letter ("ψ_T" shows the underscore; use MathTex or a Unicode
+                sub/superscript such as "ψₜ" or "r²"), or e-notation ("1.3e-4"; write 0.00013 or
+                use MathTex ``1.3\\times10^{-4}``). Formatted numbers count: ``Text(f"{E:.3f}")`` with
+                E < 0 draws an ASCII hyphen even when the source has none
+* ``MORPH``     a Transform, ReplacementTransform or TransformFromCopy between different text
+                runs longer than 2.5 s: mid-morph the text is an unreadable blend of both
+                strings drifting across the frame. Play it in 1-1.5 s, then ``self.wait`` out the beat
 * ``END``       what is still on screen when the scene ends (objects that never leave)
 
 Call ``self.qa_ignore(mob, ...)`` for objects whose overlap or position is intentional. The checks
@@ -31,10 +40,14 @@ ThreeDScene subclasses are skipped (projected positions are not checked).
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 from manim import (
     Brace,
+    ClockwiseTransform,
     Code,
+    CounterclockwiseTransform,
     DecimalNumber,
     ImageMobject,
     Line,
@@ -42,9 +55,12 @@ from manim import (
     MathTex,
     NumberPlane,
     Paragraph,
+    ReplacementTransform,
     SingleStringMathTex,
     Text,
     ThreeDScene,
+    Transform,
+    TransformFromCopy,
     ValueTracker,
     VMobject,
     config,
@@ -54,6 +70,67 @@ TEXT_TYPES = (Text, MarkupText, Paragraph, SingleStringMathTex, MathTex, Decimal
 MARGIN = 0.05            # scene units of tolerance at an edge
 SAFE_X, SAFE_Y = 6.5, 3.5  # safe area from references/style-guide.md
 OVERLAP_FRACTION = 0.12  # share of the smaller box that must be covered to report
+MORPH_SECONDS = 2.5      # a text morph longer than this shows a garbled blend for seconds
+MORPH_TYPES = (Transform, ReplacementTransform, TransformFromCopy, ClockwiseTransform, CounterclockwiseTransform)
+PLAIN_TEXT_TYPES = (Text, MarkupText, Paragraph)   # typed as-is: no LaTeX to turn "-" into a minus
+# An ASCII hyphen directly before a number at the start, after a space or after ( = : , [ /
+ASCII_MINUS = re.compile(r"(?:^|[\s(=:,\[/≈<>])-(?=\.?\d)")
+# A literal _ or ^ between a letter (Latin or Greek) and a letter, digit or brace: meant as a sub/superscript
+LITERAL_SCRIPT = re.compile(r"[A-Za-zΑ-Ωα-ωϕϑ][_^][A-Za-z0-9Α-Ωα-ω{]")
+# Python's e-notation, as f"{x:.1e}" or str() of a small float writes it: 1.3e-4, 1.6e+00
+E_NOTATION = re.compile(r"\d[eE][+\-−]?\d")
+
+
+def text_problems(s: str) -> list:
+    """Typing slips in a plain Text string that no layout check can see (pure function, for tests)."""
+    found = []
+    if ASCII_MINUS.search(s):
+        found.append('ASCII hyphen used as a minus sign (use "−", U+2212, or MathTex)')
+    if LITERAL_SCRIPT.search(s):
+        found.append('literal "_" or "^" will show as typed (use MathTex, or a Unicode sub/superscript like ₜ or ²)')
+    if E_NOTATION.search(s):
+        found.append('e-notation such as "1.3e-4" (write a plain decimal, or MathTex 1.3\\times10^{-4})')
+    return found
+
+
+def _strings(mob) -> list:
+    """The text objects in mob, as their strings (sorted), without descending into a text object."""
+    found = []
+
+    def walk(m):
+        if isinstance(m, TEXT_TYPES):
+            value = next((getattr(m, a) for a in ("original_text", "tex_string", "text")
+                          if isinstance(getattr(m, a, None), str)), type(m).__name__)
+            found.append(" ".join(value.split()))
+            return
+        for sub in m.submobjects:
+            walk(sub)
+
+    if mob is not None:
+        walk(mob)
+    return sorted(found)
+
+
+def _slow_morphs(animations, kwargs) -> list:
+    """Morphs between different text in one play() call that run longer than MORPH_SECONDS.
+    Exact types only (MoveToTarget, .animate, Rotate and other subclasses move rather than blend),
+    and a copy of the same string moving elsewhere is not a blend either."""
+    found = []
+    for anim in animations:
+        if type(anim) not in MORPH_TYPES:
+            continue
+        run_time = kwargs.get("run_time", getattr(anim, "run_time", 1.0))
+        src, dst = getattr(anim, "mobject", None), getattr(anim, "target_mobject", None)
+        if type(anim) is TransformFromCopy:
+            src, dst = dst, src   # it animates the target, starting from a copy of the source
+        if not run_time or run_time <= MORPH_SECONDS:
+            continue
+        a, b = _strings(src), _strings(dst)
+        if (a or b) and a != b:
+            found.append(f"MORPH {type(anim).__name__} from {_label(src)} to {_label(dst)} runs "
+                         f"{run_time:.1f} s: mid-morph the text is an unreadable blend. Play it in 1-1.5 s, "
+                         f"then self.wait() out the rest of the beat")
+    return found
 
 
 def _label(mob) -> str:
@@ -123,9 +200,13 @@ class LayoutGuard:
         return super().setup()
 
     def play(self, *args, **kwargs):
+        try:
+            morphs = _slow_morphs(args, kwargs)
+        except Exception:
+            morphs = []
         result = super().play(*args, **kwargs)
         try:
-            self._qa_check()
+            self._qa_check(morphs)
         except Exception as exc:  # never break a render because of the checker
             print(f"LAYOUT checker-error {type(exc).__name__}: {exc}", flush=True)
         return result
@@ -180,7 +261,7 @@ class LayoutGuard:
             walk(mob)
         return texts, shapes, lines, braces
 
-    def _qa_check(self):
+    def _qa_check(self, extra=()):
         if isinstance(self, ThreeDScene):
             return
         seen = self.__dict__.setdefault("_qa_seen", set())
@@ -199,6 +280,9 @@ class LayoutGuard:
                 return
             seen.add(message)
             print(f"LAYOUT t={t:.1f}s after anim {max(n - 1, 0)}: {message}", flush=True)
+
+        for message in extra:
+            report(message)
 
         def sides(b, l, bo, r, t_):
             return "/".join(s for s, d in (("left", l - b[0]), ("bottom", bo - b[1]), ("right", b[2] - r),
@@ -224,6 +308,11 @@ class LayoutGuard:
             elif is_text and max(sx0 - x0, x1 - sx1, sy0 - y0, y1 - sy1) > MARGIN:
                 report(f"UNSAFE {_label(mob)} is outside the safe area on the "
                        f"{sides(box, sx0, sy0, sx1, sy1)} (keep x within ±{SAFE_X}, y within ±{SAFE_Y})")
+
+        for mob in texts:
+            if isinstance(mob, PLAIN_TEXT_TYPES):
+                for problem in text_problems(str(getattr(mob, "original_text", "") or getattr(mob, "text", ""))):
+                    report(f"TEXT {_label(mob)}: {problem}")
 
         boxes = [(m, _box(m)) for m in texts]
         boxes = [(m, b) for m, b in boxes if b is not None]

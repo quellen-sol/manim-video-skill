@@ -72,13 +72,14 @@ work. It runs as your uid and gid, so everything in `out/` belongs to you.
 | `narration.kokoro.base_url` | `http://host.docker.internal:8880/v1` | OpenAI-compatible TTS endpoint; `127.0.0.1`/`localhost` are rewritten to the host |
 | `narration.kokoro.model` | `"kokoro"` | TTS model |
 | `requirements` | `[]` | extra pip packages, e.g. `["sympy==1.13.3"]`; installed once into `out/.pydeps/` (needs network, so the job gets it) |
+| `shared` | none | a directory (relative to the job, e.g. `"../shared"`) of code and data that several jobs use, such as the chapters of a long video: mounted read-only at `/shared`, put on `PYTHONPATH`, and named by `MANIM_SHARED_DIR` ([long-videos.md](long-videos.md)) |
 | `animations` | all | render only animations A to B, e.g. `"12,20"` (0-based, as in `index.txt`); same as `--animations 12,20` |
 | `stills` | `"auto"` | `auto` (one still per animation plus midpoints for preview, 8 even stills for final), `anims` (alias `beats`), `count:N`, `none` |
 | `checks` | `{}` | `light_bg` (true for light themes), `min_duration`, `max_duration` (seconds) |
 | `cache` | `true` | `false` re-renders every animation (`--disable_caching`): use it when a fix does not show up, because Manim's cache key misses some changes (e.g. swapping one rate function for another). Narrated jobs never use the cache |
 | `workers` | `1` | opt-in: render the scene as N contiguous sections in N processes and join them (`--workers N` on the command line). Output is frame-identical to a serial render: each worker replays earlier animations exactly without drawing them, and every seam is checked; it falls back to serial by itself when it cannot be used (manim-voiceover narration, `animations` set, OpenGL renderer, a failed seam check). Measurements and traps: [gpu-and-speed.md](gpu-and-speed.md) |
 | `encoders` | `1` | opt-in: Manim's `max_inflight_encoders`, i.e. keep encoding the last animations' partial movies while the next ones are drawn, instead of waiting at the end of each animation. Same frames; see [gpu-and-speed.md](gpu-and-speed.md) |
-| `timeout` | `7200` | render time limit in seconds (whole job; parallel workers each get it too) |
+| `timeout` | `7200` | render time limit in seconds (whole job; parallel workers each get it too); raise it for long narrated chapters, which render serially |
 
 Unknown keys are an error (typos fail fast). Keys that start with `_` are comments.
 
@@ -89,7 +90,10 @@ R="$SKILL_DIR/scripts/render-in-container.sh"
 "$R" jobs/unit-circle                       # render as job.json says (preview by default)
 "$R" jobs/unit-circle --quality final       # the deliverable, without editing job.json
 "$R" jobs/unit-circle --frames --at 12.5,31 # extra full-size stills from the last render
-"$R" jobs/unit-circle --geometry            # re-measure GeometryGuard rules in seconds (no frames)
+"$R" jobs/unit-circle --geometry            # dry run: every line of the scene, geometry re-measured (no frames)
+"$R" jobs/unit-circle --lint                # narration ids, words and spoken length (no Docker)
+"$R" jobs/unit-circle --small 10            # a copy of the final under 10 MB, with a legibility sheet
+"$R" --join my-video [chapters/01 chapters/02 ...] [--small 10]   # join chapter finals, check seams
 "$R" --doctor [--gpu]                       # versions, fonts, LaTeX, EGL and VA-API in the image
 "$R" --pull                                 # fetch the published image for these sources
 "$R" --build                                # build or rebuild it locally (about 6 min the first time)

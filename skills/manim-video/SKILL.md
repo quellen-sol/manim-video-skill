@@ -95,7 +95,10 @@ the edge cases shown visually, and precise notation once the picture is establis
 **Scope.** Broad prompts ("git: commit, branching, merging, rebasing, conflict strategies, in an
 enterprise") need a narrative, not a catalogue: group them into 3 to 6 chapters of 20 to 40 s,
 each with its own small diagram, and keep the whole under about 3 minutes unless asked for more.
-List what you cut in the final report. Patterns for common subjects (trig on a circle, neural
+List what you cut in the final report. **Longer than about 5 minutes** (a full derivation, "as long
+as it takes"): one job per chapter with shared code, a storyboard with a bridge between chapters,
+then join them and, if asked, make a small copy; read
+[references/long-videos.md](references/long-videos.md) before planning. Patterns for common subjects (trig on a circle, neural
 networks, commit graphs, rotating-vector series, gradient descent):
 [references/scene-patterns.md](references/scene-patterns.md).
 
@@ -122,18 +125,31 @@ Start from [templates/scene_silent.py](templates/scene_silent.py) or
   rendering. Details: "Geometry" in [references/visual-qa-checklist.md](references/visual-qa-checklist.md).
 - Put the colour legend at the top of the file as constants and use only those.
 - **Layout:** keep everything inside the safe area (x within ±6.5, y within ±3.5). Position with
-  `next_to`, `arrange`, `to_edge(buff=0.5)` and `align_to`, not hard-coded coordinates. Reserve
+  `next_to`, `arrange`, `to_edge` and `align_to`, not hard-coded coordinates. At the left and right
+  edges use `buff=0.75` or more: the frame is ±7.1 wide, so `to_edge(LEFT)` or `to_corner(UR)`
+  with the default `buff=0.5` lands outside the safe area. Reserve
   zones: title band at the top, main diagram in the middle, formulas to the side. Keep captions
   under 12 units wide.
 - **Text:** `Text` for words (set the font as the template does), `MathTex` for maths (LaTeX is
   in the image). Sizes: titles 40 to 48, labels at least 28, never below
   24; maths about 4 points larger than the words beside it. At most two lines per text object.
+  `Text` shows its string as typed: write the minus sign "−" (U+2212), never "-" before a number,
+  and no `_` or `^` (use `MathTex`, or "ψₜ", "r²"); a lone "l" reads as "I" in sans fonts, so set
+  variables in `MathTex`. Formatted numbers count: `Text(f"{E:.3f}")` with E < 0 writes a hyphen,
+  and `f"{x:.1e}"` writes "1.3e-04"; format through a helper that swaps in "−" and plain decimals.
+  The layout guard reports these as `TEXT`.
 - **Swapping text:** never fade old and new text in the same `play`, and never `Transform` one
   string into a different one (both look garbled mid-transition): fade the old out, then the new
   in (the template's `swap` helper, pattern 11).
 - **Highlighting:** `Indicate` stretches lines and `Circumscribe` reads as a glitch in stills.
   Flash a segment with `ShowPassingFlash(line.copy().set_stroke(YELLOW, width=8))`; box a
-  formula with `SurroundingRectangle` (create, hold, fade).
+  whole formula with `SurroundingRectangle` (create, hold, fade). For **one term inside a
+  formula**, use `Brace(term, DOWN, buff=0.1)` or an underline: a box around a sub-term touches or
+  cuts the neighbouring glyphs, which only shows at full resolution.
+- **Images and point clouds:** `ImageMobject` and `PMobject` cannot go in a `VGroup` (TypeError
+  mid-render); group them with `Group`. `always_redraw` must return a `VMobject`, not a `Group`;
+  animate data images with a `ValueTracker` and an updater (patterns in
+  [references/api-cheatsheet.md](references/api-cheatsheet.md)).
 - **Lifecycle:** every object that appears must leave (`FadeOut`) or be deliberately kept for the
   next beat. Clear the stage between chapters. With `Transform(a, b)`, keep animating `a`
   afterwards (it now looks like `b`); with `ReplacementTransform(a, b)`, use `b`. Mixing these
@@ -149,14 +165,20 @@ Start from [templates/scene_silent.py](templates/scene_silent.py) or
 ## Step 3: render a fast preview
 
 ```bash
+"$SKILL_DIR/scripts/render-in-container.sh" ./manim/<slug> --geometry   # dry run: about a minute
 "$SKILL_DIR/scripts/render-in-container.sh" ./manim/<slug>      # job.json "quality": "preview"
 ```
+
+`--geometry` executes every line of the scene without drawing frames: run it before any render
+longer than a couple of minutes, so a scene exception or a geometry failure costs a minute instead
+of a whole render. Narrated jobs are also linted before every render (`--lint` runs it alone): a
+narration id the scene uses but the script lacks stops the render before it starts.
 
 This renders 854x480 at 15 fps (seconds to a few minutes), runs the automated checks and
 extracts stills, and prints `VIDEO:`, `SHEET:`, `INDEX:`, `REPORT:` and `LOG:` paths. Exit
 status 4 means the render failed (the log tail is printed; LaTeX errors are flagged); 1 means a
 check FAILed. `out/report.md` says whether the layout guard ran and lists its `LAYOUT` warnings
-(`CLIPPED`, `UNSAFE`, `OFFSCREEN`, `OVERLAP`, `CROSSED`, `END`). Treat each warning as a bug
+(`CLIPPED`, `UNSAFE`, `OFFSCREEN`, `OVERLAP`, `CROSSED`, `TEXT`, `MORPH`, `END`). Treat each warning as a bug
 unless you can see it is intended (then `self.qa_ignore(mob)`). Fix render errors first
 ([references/troubleshooting.md](references/troubleshooting.md)). After the first preview, update
 the storyboard's times to match the real length. To iterate on one section, render only some
@@ -226,8 +248,12 @@ rendering, `--workers 2` renders two sections in parallel and joins them (frame-
 GPU options: [references/gpu-and-speed.md](references/gpu-and-speed.md).
 
 This writes `out/<Scene>-final.mp4` (1920x1080 at 60 fps), checks it (including the resolution
-and, if narrated, the audio) and extracts 8 evenly spaced stills. Look at the final contact sheet once more, and open 2 or 3 of its frames at full size (high
-resolution can reveal thin strokes or tiny text that the preview hid). If the final shows a bug,
+and, if narrated, the audio) and extracts 8 evenly spaced stills. Look at the final contact sheet
+once more, then check the final **at full size** where it matters: pull
+`render-in-container.sh JOB_DIR --frames --at T1,T2,...` (no re-render) at every beat you changed
+after the last preview and at the most formula- or label-dense beats, and open those frames. The
+480p preview hides collisions of a few pixels: boxes touching glyphs, a label under a moving
+pointer, cramped two-line text. If the final shows a bug,
 go back to Step 6 (it counts as an iteration) and render the final again. Then deliver: the
 absolute path of `out/<Scene>-final.mp4`, its duration and resolution, and the final report from `review.md`: assumptions (including the narration choice; if Piper spoke, that its voice is lower quality than Kokoro's), the
 storyboard in one paragraph, iterations used, bugs found and fixed, what was checked
@@ -237,7 +263,9 @@ storyboard in one paragraph, iterations used, bugs found and fixed, what was che
 
 - Write the narration in the storyboard beat by beat: conversational, about 2.5 words per
   second, sentences under 20 words. The voice says *why*; the screen shows *what*. Do not put
-  the narration on screen as text.
+  the narration on screen as text. Numbers spoken and shown must agree (the same rounding), and
+  terms TTS misreads (orbital names like "1s", "eV", scientists' names) need respelling: see
+  "Pronunciation" in [references/narration.md](references/narration.md).
 - In job.json set `"narration": {"enabled": true, "voice": "af_heart"}` and put the sentences in
   `narration.script` as `{"beats": [{"id": "intro", "text": "..."}]}`. Only Kokoro-narrated jobs
   get network access (to the TTS server, as `host.docker.internal`) and the key; the wrapper
@@ -254,7 +282,10 @@ storyboard in one paragraph, iterations used, bugs found and fixed, what was che
   it returns `KokoroService` or `PiperService`, as the engine setting says), then animate inside
   `with self.voiceover(text=line("intro")) as tracker:` (`from narration_script import line`
   reads the words from job.json) using `run_time=tracker.duration`, so the animation follows
-  the audio. Use one `voiceover` block per clause that has its own visual change, rather than
+  the audio. Stretch only motions that read well slowly (drawing, sweeps, a moving point); a
+  `Transform`, `TransformMatchingTex` or morph between shapes takes 1 to 2 s and the block then
+  waits out the sentence (manim-voiceover does this at the end of the block), because a morph
+  stretched over a 6 s sentence shows a garbled half-shape for most of it. Use one `voiceover` block per clause that has its own visual change, rather than
   splitting one long sentence by guessed fractions. Narrated renders always disable Manim's
   animation cache, which would let the picture drift from the audio.
 - If manim-voiceover is unavailable, use the fallback: `"mode": "mux"` synthesizes one WAV per
@@ -269,16 +300,17 @@ storyboard in one paragraph, iterations used, bugs found and fixed, what was che
 
 | Path | Use |
 |---|---|
-| `scripts/render-in-container.sh` | **the renderer**: job dir in, `out/` with video, report, stills; `--frames`, `--still K`, `--doctor`, `--pull`, `--build`, `--check` |
+| `scripts/render-in-container.sh` | **the renderer**: job dir in, `out/` with video, report, stills; `--geometry` (dry run), `--lint`, `--frames`, `--still K`, `--join`, `--small MB`, `--doctor`, `--pull`, `--build`, `--check` |
 | `scripts/render-in-container.ps1`, `scripts/render_in_container.py` | the same renderer from Windows PowerShell; the cross-platform Python it all runs |
 | `scripts/parallel_render.py` | opt-in parallel sections (`"workers": N`), run for you in the container |
-| `docker/` | the image (`Dockerfile`, amd64 and arm64, pinned `requirements.lock`), `compose.yml`, the opt-in `compose.gpu.yml` (Linux `/dev/dri`) and `compose.nvidia.yml` (untested), `compose.piper.yml` (Piper voices, read-only; added for Piper jobs) |
-| `scripts/check_env.sh` | read-only check of the container route (`--host`: host route; `--gpu`; `--tts`; `--fonts`) |
+| `docker/` | the image (`Dockerfile`, amd64 and arm64, pinned `requirements.lock`), `compose.yml`, the opt-in `compose.gpu.yml` (Linux `/dev/dri`) and `compose.nvidia.yml` (untested), `compose.piper.yml` (Piper voices, read-only; added for Piper jobs), `compose.shared.yml` (job.json `"shared"`, read-only) |
+| `scripts/check_env.sh` | read-only check of the container route (`--host`: host route; `--gpu`; `--tts`; `--fonts`; `--job DIR`: that job's TTS server) |
 | `scripts/setup_env.sh` | pulls or builds the image (`--host`: the host-route venv) |
 | `scripts/render.sh` | host route only: `preview`, `final` or `still` with a host-native Manim |
 | `scripts/qa_check.py` | headless checks (run for you in the container): streams, audio, empty screen, stalls, pop-ins |
 | `scripts/frames.py` | stills (run for you in the container): per animation, evenly spaced, at times, per hold or subtitle cue |
-| `scripts/manim_qa.py` | `LayoutGuard` scene mixin: clipped, unsafe, off-screen, overlapping and crossed text, leftovers |
+| `scripts/join_videos.py` | `--join` and `--small` (run for you in the container): chapters joined without audio drift, checks, seam stills; a size-limited copy with a legibility sheet |
+| `scripts/manim_qa.py` | `LayoutGuard` scene mixin: clipped, unsafe, off-screen, overlapping and crossed text, `Text` typing slips, leftovers |
 | `scripts/geometry_qa.py` | `GeometryGuard` scene mixin: measured `concentric`, `symmetric`, `within_margin`, `centered_in` rules |
 | `scripts/narration_tts.py` | the engine switch: `speech_service()` (Kokoro or Piper), synthesis for both, the Piper quality note |
 | `scripts/kokoro_service.py`, `scripts/piper_service.py`, `scripts/narration_script.py` | `KokoroService` and `PiperService` for manim-voiceover; `line(id)` reads narration from job.json |
@@ -293,6 +325,7 @@ storyboard in one paragraph, iterations used, bugs found and fixed, what was che
 | `references/container.md` | the job contract, job.json keys, narration and GPU in the container, benchmarks |
 | `references/gpu-and-speed.md` | where render time goes, parallel sections, GPU and hardware encoding per platform, measured speedups |
 | `references/environment.md` | the host route (fallback) and environment variables |
+| `references/long-videos.md` | videos over about 5 minutes: one job per chapter, shared code, bridges, render queue, join, small copy |
 | `templates/` | job.json, storyboard, review log, silent and narrated scene skeletons, narration JSON |
 
 ## Host route (fallback, only without Docker)

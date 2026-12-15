@@ -79,9 +79,30 @@ Rules:
 - Arrows: `Arrow(start, end, buff=0.1)` so arrowheads do not hide inside boxes; keep
   `max_tip_length_to_length_ratio` default.
 - **Highlighting:** a segment gets a flash along it (`ShowPassingFlash` of a thick yellow copy);
-  a formula or region gets a `SurroundingRectangle` that is created, held for a second, then
-  faded. Avoid `Indicate` on lines (it stretches them) and `Circumscribe` on formulas (it reads
-  as a stray overline in stills).
+  a whole formula or region gets a `SurroundingRectangle` that is created, held for a second, then
+  faded. **One term inside a formula** gets a `Brace(term, DOWN, buff=0.1)` with a short label, an
+  underline, or a colour change of that term: a rectangle around a sub-term touches or cuts the
+  neighbouring glyphs ("=", brackets, subscripts), which shows only at full resolution (found in 4
+  of 10 chapters of one video). Avoid `Indicate` on lines (it stretches them) and `Circumscribe`
+  on formulas (it reads as a stray overline in stills).
+- **Minus signs and scripts in `Text`:** `Text` shows exactly what you type. Write "−" (U+2212)
+  for negative numbers ("−13.6 eV"), never "-"; use `MathTex` or Unicode for sub- and
+  superscripts ("ψₜ", "r²", never "ψ_T"). Keep each number identical, in rounding too, wherever it
+  appears and in the narration. The layout guard reports slips as `LAYOUT ... TEXT`.
+  Computed values slip past a search of the source: `Text(f"{E:.3f}")` with E < 0 draws "-11.957",
+  and `f"{err:.1e}"` draws "1.3e-04". Format every number shown in `Text` through one helper:
+
+  ```python
+  def num(x, fmt=".3f"):
+      return format(x, fmt).replace("-", "−")    # "−11.957"; use a fixed-point fmt, not "e"
+  ```
+
+  In `MathTex`, a minus that follows `\text{...}` (spaces or `\quad` between do not help) is set
+  as a binary minus with a gap: `\text{exact: } -13.606` shows "exact: − 13.606". Write
+  `{-}13.606` to keep it against the number.
+- **Edges:** the frame is ±7.1 by ±4.0; the safe area ±6.5 by ±3.5. `to_edge(LEFT)` and
+  `to_corner(...)` with the default `buff=0.5` put text at x ≈ ±6.6, outside it: use `buff=0.75`
+  at the left and right edges.
 - Moving labels (branch tags, pointers) travel along arcs (`.animate(path_arc=...)`) or move
   before new edges are drawn, so they never slide across other labels.
 - Animation `run_time`: 0.5 to 1 s for small changes, 1 to 2 s for main reveals, 3 to 6 s for
